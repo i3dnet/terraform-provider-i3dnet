@@ -39,7 +39,7 @@ var (
 
 const (
 	flexkubeCreateTimeout = 60 * time.Minute
-	flexkubeUpdateTimeout = 30 * time.Minute
+	flexkubeUpdateTimeout = 60 * time.Minute
 	flexkubeDeleteTimeout = 60 * time.Minute
 
 	// flexkubeWriteAttempts bounds the GET + write loop that a 412 (another
@@ -97,7 +97,9 @@ func (r *flexkubeClusterResource) Schema(ctx context.Context, _ resource.SchemaR
 			"that starts with `replicas` of 1 or more. These are checked at plan time.\n\n" +
 			"Changing a worker pool's `replicas`, or raising its `min` above `replicas`, waits until the pool holds " +
 			"that many Ready nodes, or until the removed nodes have left the cluster, within the `update` timeout. " +
-			"Upgrades do not wait: they run for hours. Follow them with `i3dnet_flexkube_cluster_status`.\n\n" +
+			"Raising a `min_*_version` floor waits until the cluster runs that version, within the same timeout. The " +
+			"status the wait reads can lag up to 15 minutes, and a rollout reboots every node, so raise `timeouts.update` " +
+			"for large clusters. A failed rollout fails the apply.\n\n" +
 			"After `terraform import`, a `timeouts` block in the configuration shows as an in-place change. " +
 			"Applying it only updates the state.\n\n" +
 			"The guide *Managing FlexKube clusters with Terraform* covers deploying into the cluster, fetching a " +
@@ -493,6 +495,12 @@ func (r *flexkubeClusterResource) Update(ctx context.Context, req resource.Updat
 		last = &c
 	}
 
+	type requestedUpgrade struct {
+		component flexkube_api.CreateClusterUpgradeRequestComponent
+		version   string
+	}
+	var upgraded []requestedUpgrade
+
 	// After the PATCH: a switch to upgrade_policy = "manual" in the same plan
 	// has to land before a named version is accepted.
 	for _, u := range []struct {
@@ -511,6 +519,7 @@ func (r *flexkubeClusterResource) Update(ctx context.Context, req resource.Updat
 			return
 		}
 		last = &c
+		upgraded = append(upgraded, requestedUpgrade{u.component, u.planned.ValueString()})
 	}
 
 	if last == nil {
@@ -535,6 +544,13 @@ func (r *flexkubeClusterResource) Update(ctx context.Context, req resource.Updat
 	resized := resizedPools(plan.nodePools(ctx, &resp.Diagnostics), state.nodePools(ctx, &resp.Diagnostics), autoscaled)
 	if err := r.waitForPools(ctx, id, resized); err != nil {
 		addFlexkubeErrorToDiags(fmt.Sprintf("FlexKube cluster %s did not reach its node pool sizes", id), err, &resp.Diagnostics)
+		return
+	}
+	for _, u := range upgraded {
+		if err := r.waitForUpgrade(ctx, id, u.component, u.version); err != nil {
+			addFlexkubeErrorToDiags(fmt.Sprintf("FlexKube cluster %s did not finish upgrading %s", id, u.component), err, &resp.Diagnostics)
+			return
+		}
 	}
 }
 

@@ -180,7 +180,7 @@ output "cluster_id" {
 
 ## Scale a pool
 
-Change `replicas` on a worker pool, or raise its `min` above the current `replicas`. `terraform apply` waits until the pool holds that many Ready nodes; when you scale down, it waits until the removed nodes have left the cluster. A new bare-metal server usually takes 5 to 10 minutes. The wait is bounded by the `update` timeout (30 minutes by default):
+Change `replicas` on a worker pool, or raise its `min` above the current `replicas`. `terraform apply` waits until the pool holds that many Ready nodes; when you scale down, it waits until the removed nodes have left the cluster. A new bare-metal server usually takes 5 to 10 minutes. The wait is bounded by the `update` timeout (60 minutes by default):
 
 ```terraform
 resource "i3dnet_flexkube_cluster" "game" {
@@ -199,7 +199,7 @@ You can raise `max` but not lower it. Under `scaling_policy = "autoscaled"`, clu
 
 With `upgrade_policy = "automatic"` (the default), FlexKube upgrades the cluster inside its `maintenance_window`, as far as `track` allows. The cluster's versions in `talos_version` and `kubernetes_version` follow, and the plan stays empty. Without a `maintenance_window`, the cluster still upgrades automatically, inside i3D.net's default window; set one to choose when.
 
-To choose versions yourself, set `upgrade_policy = "manual"` and raise `min_talos_version` or `min_kubernetes_version`. Raise one per `apply`: FlexKube upgrades one component at a time. The `apply` returns when FlexKube accepts the upgrade; the rollout itself can take hours.
+To choose versions yourself, set `upgrade_policy = "manual"` and raise `min_talos_version` or `min_kubernetes_version`. Raise one per `apply`: FlexKube upgrades one component at a time. The `apply` waits until the cluster runs the new version, and fails if the rollout fails. The status it reads can lag up to 15 minutes behind the cluster, and a rollout reboots every node one at a time, so for a large cluster raise `timeouts.update`. If the wait times out, the upgrade still continues; follow it with the status data source.
 
 Follow an upgrade with the status data source. `held_reason` says why an upgrade is not running, for example `outside-window`:
 

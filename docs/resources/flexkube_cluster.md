@@ -7,7 +7,7 @@ description: |-
   FlexKube upgrades clusters on its own inside the maintenance window. The cluster's versions are therefore split in two: min_talos_version and min_kubernetes_version are floors you own, and talos_version and kubernetes_version report what the cluster is pinned to. A platform upgrade moves the pin and never produces a diff. Raising a floor above the pin requests that exact version and needs upgrade_policy = "manual".
   Name, location, the set of node pools and a pool's instance type, role, labels, contract and allow_scheduling cannot change on an existing cluster. Changing them is a plan error, not a replacement: replacing a cluster loses every workload on it, so it has to be asked for with terraform apply -replace.
   A cluster needs exactly one control-plane pool of a fixed, odd size and at least one worker pool that starts with replicas of 1 or more. These are checked at plan time.
-  Changing a worker pool's replicas, or raising its min above replicas, waits until the pool holds that many Ready nodes, or until the removed nodes have left the cluster, within the update timeout. Upgrades do not wait: they run for hours. Follow them with i3dnet_flexkube_cluster_status.
+  Changing a worker pool's replicas, or raising its min above replicas, waits until the pool holds that many Ready nodes, or until the removed nodes have left the cluster, within the update timeout. Raising a min_*_version floor waits until the cluster runs that version, within the same timeout. The status the wait reads can lag up to 15 minutes, and a rollout reboots every node, so raise timeouts.update for large clusters. A failed rollout fails the apply.
   After terraform import, a timeouts block in the configuration shows as an in-place change. Applying it only updates the state.
   The guide Managing FlexKube clusters with Terraform covers deploying into the cluster, fetching a kubeconfig for kubectl, scaling and upgrades.
 ---
@@ -22,7 +22,7 @@ Name, location, the set of node pools and a pool's instance type, role, labels, 
 
 A cluster needs exactly one `control-plane` pool of a fixed, odd size and at least one `worker` pool that starts with `replicas` of 1 or more. These are checked at plan time.
 
-Changing a worker pool's `replicas`, or raising its `min` above `replicas`, waits until the pool holds that many Ready nodes, or until the removed nodes have left the cluster, within the `update` timeout. Upgrades do not wait: they run for hours. Follow them with `i3dnet_flexkube_cluster_status`.
+Changing a worker pool's `replicas`, or raising its `min` above `replicas`, waits until the pool holds that many Ready nodes, or until the removed nodes have left the cluster, within the `update` timeout. Raising a `min_*_version` floor waits until the cluster runs that version, within the same timeout. The status the wait reads can lag up to 15 minutes, and a rollout reboots every node, so raise `timeouts.update` for large clusters. A failed rollout fails the apply.
 
 After `terraform import`, a `timeouts` block in the configuration shows as an in-place change. Applying it only updates the state.
 

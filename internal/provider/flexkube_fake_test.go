@@ -53,6 +53,12 @@ type fakeFlexkube struct {
 	// poolsStuck keeps /status on the old sizes for good, as when no server comes.
 	poolsStuck  bool
 	statusReads int
+
+	// upgradeLag is how many /status reads after an upgrade request still
+	// report the old version, as while a rollout runs or the cache is stale.
+	upgradeLag int
+	// upgradeFails makes a requested rollout end in phase failed.
+	upgradeFails bool
 }
 
 type fakeCluster struct {
@@ -63,6 +69,10 @@ type fakeCluster struct {
 	// reads left before it catches up with the pools' replicas.
 	observed map[string]int
 	lag      int
+	// running is each component's version as /status reports it, and
+	// upgradeLag the reads left before it catches up with the pin.
+	running    map[flexkube_api.CreateClusterUpgradeRequestComponent]string
+	upgradeLag int
 }
 
 func newFakeFlexkube(t *testing.T) *fakeFlexkube {
@@ -185,7 +195,8 @@ func (f *fakeFlexkube) serve(w http.ResponseWriter, r *http.Request) {
 				ContractId: p.ContractId,
 			})
 		}
-		fc := &fakeCluster{c: c, generation: 1, observed: map[string]int{}}
+		fc := &fakeCluster{c: c, generation: 1, observed: map[string]int{},
+			running: map[flexkube_api.CreateClusterUpgradeRequestComponent]string{flexkube_api.Talos: talos, flexkube_api.Kubernetes: kube}}
 		for _, p := range c.NodePools {
 			fc.observed[p.Name] = p.Replicas
 		}
@@ -328,6 +339,7 @@ func (f *fakeFlexkube) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		v := body.Version.MustGet()
+		fc.upgradeLag = f.upgradeLag
 		if body.Component == flexkube_api.Talos {
 			fc.c.TalosVersion = &v
 		} else {
@@ -366,12 +378,26 @@ func (f *fakeFlexkube) serve(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		poolsJSON, _ := json.Marshal(pools)
+		phase, errField := "done", ""
+		if fc.upgradeLag > 0 {
+			fc.upgradeLag--
+			phase = "upgrading"
+		} else {
+			for comp, pin := range map[flexkube_api.CreateClusterUpgradeRequestComponent]string{
+				flexkube_api.Talos: *fc.c.TalosVersion, flexkube_api.Kubernetes: *fc.c.KubernetesVersion} {
+				if fc.running[comp] != pin && f.upgradeFails {
+					phase, errField = "failed", `,"error":"rollout broke"`
+					continue
+				}
+				fc.running[comp] = pin
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"phase":"running","machines":{"total":1,"healthy":1},
 "controlPlane":{"phase":"running","machines":{"total":1,"healthy":1},"nodes":[{"name":"cp-0","stage":"running","ready":true}]},
 "nodePools":%s,"loadBalancer":{"state":"reserved","addresses":[{"address":"192.0.2.10","inUse":true},{"address":"192.0.2.11","inUse":false}],"observedAt":"2026-12-02T12:00:00Z"},"ports":[],
-"upgrade":{"talos":{"phase":"done","currentVersion":%q,"targetVersion":"v1.10.5","heldReason":"outside-window"},
-"kubernetes":{"phase":"done","currentVersion":%q}}}`, poolsJSON, *fc.c.TalosVersion, *fc.c.KubernetesVersion)
+"upgrade":{"talos":{"phase":%q,"currentVersion":%q,"targetVersion":"v1.10.5","heldReason":"outside-window"%s},
+"kubernetes":{"phase":%q,"currentVersion":%q}}}`, poolsJSON, phase, fc.running[flexkube_api.Talos], errField, phase, fc.running[flexkube_api.Kubernetes])
 
 	case len(parts) == 3 && parts[1] == "kubeconfig":
 		w.Header().Set("Content-Type", "application/yaml")
