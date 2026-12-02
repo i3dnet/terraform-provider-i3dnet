@@ -1,0 +1,2598 @@
+openapi: 3.1.0
+info:
+  title: flexkube
+  version: 0.1.0
+  description: |
+    Manage customer Kubernetes clusters provisioned via Sidero Omni.
+
+    Deployed behind an API Gateway. Every request through the gateway needs
+    an `x-api-key` header: the gateway checks it and the API never reads it.
+    The gateway then authenticates the caller and injects `x-k-number`, the
+    customer number as `K<digits>`; the caller is the number without the `K`.
+
+    The gateway also sends `X-Organization-Id`, which the API does not read
+    yet: the caller's number without the `K` owns the cluster. The cluster's
+    payer is the caller's full `x-k-number`, or `PAYER_KNUMBER_OVERRIDE` when
+    the deployment sets one (dev only), fixed at creation.
+
+    Requests with a missing or malformed `x-k-number` header are rejected with
+    `400 Bad Request` (`missing-identity`), and a caller not enabled for this
+    API with `403 Forbidden` (`user-not-enabled`).
+
+    A request whose `Accept` header rules out the media type an operation
+    responds with is rejected with `406 Not Acceptable` (`not-acceptable`),
+    after those checks. A missing `Accept`, `*/*` and wildcard subtypes are
+    accepted. Errors are always sent as `application/problem+json`.
+
+    Each operation names the gate that admits a caller in `x-permission`:
+    `allowlisted-user` for every public operation. It states what is enforced
+    today, not a permission scheme; per-operation permissions come with the
+    shared authorization model.
+
+    Every response carries an `X-Request-Id` header that echoes the
+    gateway-issued correlation ID. The same value appears as `requestId`
+    in any `application/problem+json` body — quote it in support tickets.
+servers:
+  - url: https://api.i3d.net/flexkube
+    description: Production
+  - url: https://api-testing.preprod.frmtl1.iks.i3d.network/flexkube
+    description: Development
+security:
+  - gatewayApiKey: []
+tags:
+  - name: Clusters
+    x-audience: public
+    description: Create, list, read, change and delete clusters.
+  - name: Kubeconfig
+    x-audience: public
+    description: Download a cluster's admin or read-only kubeconfig.
+  - name: Status
+    x-audience: public
+    description: A cluster's live status and the progress of its creation or deletion.
+  - name: Backups and upgrades
+    x-audience: public
+    description: List a cluster's etcd snapshots and upgrade its components.
+paths:
+  /v1/clusters:
+    x-audience: public
+    post:
+      x-audience: public
+      x-permission: allowlisted-user
+      summary: Create a cluster
+      operationId: createCluster
+      tags:
+        - Clusters
+      description: |
+        Accepts an optional `Idempotency-Key` header; when absent, the server
+        derives one from the request instead of rejecting it. See the
+        `Idempotency-Key` header parameter for the derivation, replay,
+        and conflict contract. Returns 409 when the payer's cluster quota is
+        exceeded or when a cluster with this name already exists in the
+        organization — the two causes are distinguished by the problem
+        `code` (see the 409 response below).
+
+        Permission: any `allowlisted-user` may create. A create that sends only
+        the members documented here is never refused with `E040100`,
+        `E040110`, `E040150` or `E040160`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateClusterRequest'
+      responses:
+        '202':
+          description: |
+            Accepted: the cluster exists and is being provisioned, which takes
+            minutes. `links.status` is the provisioning status resource to
+            poll. A replay answers the same `202`, body and `Location`, but no
+            `ETag`: the stored tag may no longer be current, and sending it
+            would invite a `412`. Read the cluster for a current one.
+          headers:
+            Location:
+              required: true
+              description: The new cluster, `/v1/clusters/{id}`.
+              schema:
+                type: string
+                format: uri-reference
+            ETag:
+              $ref: '#/components/headers/WrittenClusterETag'
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Cluster'
+                  - required:
+                      - links
+                    properties:
+                      links:
+                        allOf:
+                          - $ref: '#/components/schemas/ClusterLinks'
+                          - required:
+                              - status
+        '400':
+          description: |
+            - `E000008` Missing request body: the body is empty.
+            - `E000011` Invalid JSON: the body is not valid JSON.
+            - `E040010` Wrong member type: a member holds a JSON type this
+              route does not accept; `errors` names it.
+            - `E040040` Invalid idempotency key: `Idempotency-Key` is over 64
+              bytes or holds a byte outside printable ASCII.
+            - `E040050` Missing identity: `x-k-number` is absent or malformed.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      code:
+                        enum:
+                          - E000008
+                          - E000011
+                          - E040010
+                          - E040040
+                          - E040050
+        '403':
+          description: |
+            - `E040090` Forbidden: the caller is not enabled for this API.
+            - `E040100` Instance override not permitted: the request set a
+              member not documented here that the caller is not enabled to
+              set. Nothing was created.
+            - `E040110` Provider override not permitted: a node pool set a
+              member not documented here that the caller is not enabled to
+              set. Nothing was created.
+            - `E040120` Track not permitted: `track` named `stable` or
+              `rapid`, and the organization is not enabled for them. Only
+              `patch` is generally available. Nothing was created.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      code:
+                        enum:
+                          - E040090
+                          - E040100
+                          - E040110
+                          - E040120
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '409':
+          $ref: '#/components/responses/CreateClusterConflict'
+        '422':
+          description: |
+            - `E040140` Validation failed: one or more values were refused;
+              `errors` lists each. This includes a node pool whose cluster and
+              pool names join to the same Omni MachineSet id as a pool of
+              another cluster in the organization that is not deleted (cluster
+              `a` with pool `b-c`, cluster `a-b` with pool `c`), or whose
+              63-character Omni MachineClass id, shortened with a hash past that
+              length, matches such a pool's or another pool's in the same
+              request. The error is keyed on `nodePools[i].name` and names the
+              clashing pool, and its cluster when it is another one. It also
+              includes a `location` where FlexKube is not offered: the error is
+              keyed on `location` and names the offered locations.
+            - `E040150` Unknown Omni instance: a member not documented here
+              names no configured Omni instance; `errors` names the member.
+              Beside other refused values it is reported under `E040140`
+              instead, so read `errors`, not `code`.
+            - `E040160` Unknown infra provider: a node pool member not
+              documented here names no infra provider on the cluster's Omni
+              instance; `errors` names each such member. Beside other refused
+              values it is reported under `E040140` instead, so read `errors`,
+              not `code`. With the Omni instance itself unknown it is not
+              checked, as there is no instance to resolve it on; every other
+              refused value is still listed.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      code:
+                        enum:
+                          - E040140
+                          - E040150
+                          - E040160
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+    get:
+      x-audience: public
+      x-permission: allowlisted-user
+      summary: List clusters
+      operationId: listClusters
+      tags:
+        - Clusters
+      parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - name: cursor
+          in: query
+          description: Opaque pagination cursor, carried in a previous page's `links.next` or `links.prev`; follow those links rather than construct or decode one.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListClustersResponse'
+        '400':
+          $ref: '#/components/responses/ListBadRequest'
+        '403':
+          $ref: '#/components/responses/UserNotEnabled'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /v1/clusters/{id}:
+    x-audience: public
+    parameters:
+      - $ref: '#/components/parameters/ClusterId'
+    get:
+      x-audience: public
+      x-permission: allowlisted-user
+      summary: Get a cluster
+      operationId: getCluster
+      tags:
+        - Clusters
+      description: |
+        A cluster whose teardown finished answers 404, the same as one that
+        never existed. `GET /v1/clusters/{id}/deletion` tells the two apart for
+        the retention window after the delete.
+      responses:
+        '200':
+          description: OK
+          headers:
+            ETag:
+              $ref: '#/components/headers/ClusterETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cluster'
+        '400':
+          $ref: '#/components/responses/MissingIdentity'
+        '403':
+          $ref: '#/components/responses/UserNotEnabled'
+        '404':
+          $ref: '#/components/responses/ClusterNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+    patch:
+      x-audience: public
+      x-permission: allowlisted-user
+      summary: Write a cluster's node pool shape
+      operationId: patchCluster
+      tags:
+        - Clusters
+      description: |
+        Writes node pool shape — `min`, `max` and `replicas` per named pool. A
+        count field against the control-plane pool is rejected with 422: it is
+        unsizable under either scaling policy.
+
+        `max` moves upward only: lowering it is rejected with 422 stating that
+        shrinking is not available yet. `min` moves in both directions. A
+        lowering of `min` widens the pool's admission band and nothing else —
+        it moves no count and removes no machine — so it is accepted under
+        either scaling policy and reads nothing from Omni. Under `autoscaled`
+        the lowered floor is what cluster-autoscaler is served as the node
+        group's `minSize`; under `manual` it is what lets a subsequent
+        `replicas` lowering satisfy `min <= replicas <= max`.
+
+        Lowering `replicas` on a `manual` cluster is accepted. The machines that
+        will go are chosen while the request is served and recorded with it, so
+        the cluster removes machines it named rather than leaving the choice to
+        Omni. They are then drained and torn down one at a time until the pool
+        reaches the count asked for, which is work that continues after the 200.
+        A lowering to the pool's `min` is accepted; one below it is rejected 422
+        against `replicas` naming `min <= replicas <= max`, and not as a shrink.
+        Re-sending the count already held is accepted and moves nothing. While a
+        lowering is still draining, a further `replicas` write on that pool is
+        rejected 409: the count cannot move off the one already asked for until
+        the machines already named are gone. A `replicas` the pool's own bounds
+        already refuse is answered 422 first — the submitted value is checked
+        before the pool's state.
+
+        Removal is best-effort with respect to PodDisruptionBudgets. Each machine
+        is reset gracefully, which runs a real Kubernetes eviction with a
+        five-minute cap before the node is deleted and the hardware wiped. An
+        eviction that cannot be honoured inside that window is logged and the
+        reset proceeds, so a budget delays a removal rather than preventing one.
+
+        Choosing the machines reads them from Omni. A pool holding fewer machines
+        than the lowering names is rejected 409, and an Omni that cannot be
+        reached returns 503 and applies nothing.
+
+        Accepted only on a cluster in `active`. `pending` and `creating` return
+        409 (the machines a count change targets do not exist yet), as do
+        `deleting` and `failed`. A `deleted` cluster, a cluster owned by
+        another organization and a cluster id that does not exist all return
+        the same 404 body, whatever `If-Match` carries.
+
+        Accepts an optional `Idempotency-Key` header. See the
+        `Idempotency-Key` header parameter for the replay and conflict
+        contract. This route does NOT derive a key when the header is absent:
+        with no key it records nothing and replays nothing, and every request
+        executes fresh. That is safe because a duplicate submission either
+        re-sends a count already held, which moves nothing, or asks to lower a
+        pool that is already draining, which is rejected 409. Neither removes a
+        second machine.
+
+        Writes `scalingPolicy`, which names who owns the counts. Setting it to
+        `autoscaled` hands sizing to cluster-autoscaler and changes no count:
+        the stored `min` and `max` are the bounds it takes over from. While the
+        cluster is `autoscaled` a `replicas` write is rejected with 422 — the
+        autoscaler recomputes from its own view every few seconds and would
+        overwrite it — while `min` stays writable in both directions and `max`
+        upward only.
+
+        Setting it back to `manual` changes no count either, and removes no
+        machine: `replicas` already holds the count the cluster is converged to,
+        whichever actor last wrote it. A policy change in either direction reads
+        nothing from Omni, so an Omni outage does not refuse one.
+
+        Raising a pool's `min` above that pool's stored `replicas` raises
+        `replicas` to the new `min` in the same write, under either policy — a
+        floor the cluster cannot honour would be a number nothing obeys. A `min`
+        raise at or below the stored `replicas` leaves the count alone, and a
+        `min` raised past the pool's `max` is still refused 422 against `min`,
+        writing neither count. This is not a `replicas` write: the value is
+        derived from `min`, and a `replicas` field is still refused under
+        `autoscaled`.
+
+        A patch raising any pool's `max` is charged against the organization's
+        quota first, as the whole new `max` summed per (location, instance
+        type) across the cluster's pools rather than the difference from the
+        old one. Over quota returns 409; a quota service that cannot be
+        reached returns 503 and applies nothing. A patch raising no `max` is
+        not charged.
+
+        Writes `upgradePolicy`, `track` and `maintenanceWindow` too, each on its
+        own and each leaving the other two and the pool shape alone: a customer
+        takes manual control for a release freeze and hands it back afterwards
+        without recreating the cluster. A supplied `maintenanceWindow` replaces
+        the stored one whole and takes the same rules a create takes, and a
+        `maintenanceWindow` of `null` clears it. Versions stay unwritable here.
+
+        Naming `track` `stable` or `rapid` is refused with 403 `E040120` unless
+        the organization is enabled for them, even when the cluster already
+        holds that track. A body with an unaccepted enum value, or a `null` on a
+        field other than `maintenanceWindow` and `publicPorts`, never gets this
+        403: it gets the 422, after the cluster lookup (404, 409, 412).
+        Otherwise the 403 comes first, before the `maintenanceWindow`, pool and
+        `publicPorts` rules and the cluster lookup. Leaving `track` out passes whatever the cluster
+        holds, and `patch` always passes.
+
+        Writes `publicPorts`, the public ports the cluster needs, as a list that
+        replaces the stored one whole; `[]` clears it, and leaving it out keeps
+        it. The list is a set: it is stored sorted, so the same ports in
+        another order write nothing. Nothing opens the ports yet: the list is
+        recorded and echoed.
+
+        Every other write through this route is a spec write: it bumps the
+        cluster's generation, so the reconciler sees the row as unconverged. A
+        `publicPorts` write does not bump the generation, since ports are not
+        the cluster's converged shape; it moves the `ETag` all the same. A
+        request naming only values the cluster already holds writes nothing at
+        all.
+
+        The response body is what `GET /v1/clusters/{id}` returns for the
+        committed cluster, so no follow-up read is needed.
+
+        The body is a JSON Merge Patch (RFC 7396) and must be sent as
+        `application/merge-patch+json`; media type parameters such as
+        `charset` are accepted. Any other `Content-Type`, `application/json`
+        included, and a request with none, return 415 before anything else is
+        read: no idempotency record is consulted or written, and the cluster
+        is not looked up.
+
+        `If-Match` is required and must carry the cluster's current `ETag`,
+        read from `GET /v1/clusters/{id}` or from the previous PATCH's
+        response. Without it the request returns 428, as it does for
+        `If-Match: *`, which matches any version and so guards nothing; like
+        the 415, that is answered before the idempotency key is consulted. A
+        tag that is not the current one returns 412 and writes nothing. The
+        comparison is made against the row the write has locked, not a read
+        before it, so a change that lands between the client's GET and the
+        commit (another client, the autoscaler, a scheduled upgrade) is a 412
+        rather than a silent overwrite. The 412 records nothing under an
+        `Idempotency-Key`, so a retry under the same key executes fresh.
+        `If-Match` may list several tags; the request proceeds when one of
+        them is current. A weak tag (`W/"…"`) is read as its strong form, so
+        the tag a compressing proxy hands back still names the version.
+
+        Retrying a PATCH whose 200 was lost: a first attempt that changed a
+        value already moved the `ETag`, so a retry sending the same `If-Match`
+        returns 412 (one that changed nothing left the `ETag` where it was).
+        Read the cluster again before retrying, and resend only if the change
+        is still wanted against what it now holds. The one exception is a
+        retry under the first attempt's `Idempotency-Key` with the same body:
+        it gets the first attempt's stored response (`Idempotent-Replayed:
+        true`), not a 412. That holds when the retry arrives after the first
+        attempt committed, since the key is resolved before `If-Match` is
+        compared, and when it arrives while the first attempt is still in
+        flight, since a retry refused against that attempt's commit replays
+        it instead. It still needs an `If-Match` to pass the 428, current or
+        not. A retry with no key, or with a new one, executes fresh and gets
+        the 412.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/merge-patch+json:
+            schema:
+              $ref: '#/components/schemas/PatchClusterRequest'
+      responses:
+        '200':
+          description: OK
+          headers:
+            ETag:
+              $ref: '#/components/headers/WrittenClusterETag'
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cluster'
+        '400':
+          description: |
+            - `E000011` Invalid JSON: the body is not valid JSON.
+            - `E040010` Wrong member type: a member holds a JSON type this
+              route does not accept; `errors` names it.
+            - `E040040` Invalid idempotency key: `Idempotency-Key` is over 64
+              bytes or holds a byte outside printable ASCII.
+            - `E040050` Missing identity: `x-k-number` is absent or malformed.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      code:
+                        enum:
+                          - E000011
+                          - E040010
+                          - E040040
+                          - E040050
+        '403':
+          description: |
+            - `E040090` Forbidden: the caller is not enabled for this API.
+            - `E040120` Track not permitted: `track` named `stable` or
+              `rapid`, and the organization is not enabled for them. Only
+              `patch` is generally available. Nothing was changed.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      code:
+                        enum:
+                          - E040090
+                          - E040120
+        '404':
+          $ref: '#/components/responses/ClusterNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '409':
+          $ref: '#/components/responses/PatchClusterConflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          description: |
+            - `E040140` Validation failed: one or more values were refused;
+              `errors` lists each.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      code:
+                        enum:
+                          - E040140
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+    delete:
+      x-audience: public
+      x-permission: allowlisted-user
+      summary: Delete a cluster
+      operationId: deleteCluster
+      tags:
+        - Clusters
+      description: |
+        Accepts an optional `Idempotency-Key` header; when absent, the server
+        derives one from the request instead of rejecting it. See the
+        `Idempotency-Key` header parameter for the derivation, replay,
+        and conflict contract. A cluster whose deletion has already been
+        requested returns 202 with its current representation and records no
+        second request; this guard fires independent of the idempotency key
+        used. A cluster already in the `deleted` state returns 404.
+
+        The 202 body is the cluster row as written, not a synthesised
+        representation. The request is recorded when `deletionRequestedAt` is
+        set; `state` follows on the reconciler's next pass, so it may still
+        read the prior value here and on a GET for up to one sweep interval.
+        Teardown is finished when the cluster answers 404; follow the 202's
+        `Location`, `GET /v1/clusters/{id}/deletion`, which tells a finished
+        delete from a cluster that never existed. A teardown that failed rests at
+        `state: failed` with `deletionRequestedAt` still set and `lastError`
+        saying why; a repeat DELETE re-arms it.
+
+        `If-Match` is required and must carry the cluster's current `ETag`,
+        read from `GET /v1/clusters/{id}`. Without it the request returns 428,
+        as it does for `If-Match: *`; that is answered before the idempotency
+        key is consulted, so not even a replay is served without one. A tag
+        that is not the current one returns 412 and records nothing. A
+        recorded deletion request moves the `ETag`, so a repeat DELETE reads
+        the cluster again first; a retry under the first attempt's
+        `Idempotency-Key`, or the derived one, replays the first attempt's 202
+        instead, since the key is resolved before `If-Match` is compared. A
+        cluster already `deleted` returns 404 whatever tag is sent.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: |
+            Accepted: teardown has been requested. `Location` and
+            `links.status` are the deletion status resource to poll. A replay answers the same `202`, body and
+            `Location`. Neither carries an `ETag`; a replayed one could be stale
+            and invite a `412`, so read the cluster for a current one.
+          headers:
+            Location:
+              required: true
+              description: The deletion status resource, `/v1/clusters/{id}/deletion`.
+              schema:
+                type: string
+                format: uri-reference
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Cluster'
+                  - required:
+                      - links
+                    properties:
+                      links:
+                        allOf:
+                          - $ref: '#/components/schemas/ClusterLinks'
+                          - required:
+                              - status
+        '400':
+          $ref: '#/components/responses/DeleteClusterBadRequest'
+        '403':
+          $ref: '#/components/responses/UserNotEnabled'
+        '404':
+          $ref: '#/components/responses/ClusterNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '409':
+          $ref: '#/components/responses/IdempotencyKeyReused'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /v1/clusters/{id}/kubeconfig:
+    x-audience: public
+    parameters:
+      - $ref: '#/components/parameters/ClusterId'
+    get:
+      x-audience: public
+      x-permission: allowlisted-user
+      summary: Download the cluster kubeconfig (YAML)
+      operationId: getClusterKubeconfig
+      tags:
+        - Kubeconfig
+      responses:
+        '200':
+          description: OK
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              description: attachment; filename="<cluster>-kubeconfig.yaml"
+          content:
+            application/yaml:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/MissingIdentity'
+        '403':
+          $ref: '#/components/responses/UserNotEnabled'
+        '404':
+          $ref: '#/components/responses/ClusterOrOmniClusterNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '409':
+          $ref: '#/components/responses/KubeconfigUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /v1/clusters/{id}/kubeconfig/readonly:
+    x-audience: public
+    parameters:
+      - $ref: '#/components/parameters/ClusterId'
+    get:
+      x-audience: public
+      x-permission: allowlisted-user
+      summary: Download the read-only cluster kubeconfig (YAML)
+      operationId: getClusterReadonlyKubeconfig
+      tags:
+        - Kubeconfig
+      description: |
+        Mints a kubeconfig authenticating as the `flexkube-readonly` user,
+        bound to the built-in `view` ClusterRole. Same guards and TTL as the
+        admin kubeconfig endpoint.
+      responses:
+        '200':
+          description: OK
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              description: attachment; filename="<cluster>-readonly-kubeconfig.yaml"
+          content:
+            application/yaml:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/MissingIdentity'
+        '403':
+          $ref: '#/components/responses/UserNotEnabled'
+        '404':
+          $ref: '#/components/responses/ClusterOrOmniClusterNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '409':
+          $ref: '#/components/responses/KubeconfigUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /v1/clusters/{id}/status:
+    x-audience: public
+    parameters:
+      - $ref: '#/components/parameters/ClusterId'
+    get:
+      x-audience: public
+      x-permission: allowlisted-user
+      summary: Live observed cluster status
+      operationId: getClusterStatus
+      tags:
+        - Status
+      description: |
+        Returns the cluster's live observed condition. Everything outside the
+        `upgrade`, `loadBalancer` and `ports` blocks is fetched from Omni on
+        every request and never cached; `loadBalancer` is what FlexKube last
+        observed in the cluster, as its `observedAt` says. `ports` is read from
+        FlexKube's own record of each public port interval, never from GLAD,
+        and is present even when Omni holds nothing for the cluster.
+        The reads the `upgrade` block is built from — Omni's rollout status and
+        version catalog, and the i3D OS catalog — are cached for up to 15
+        minutes, so that block can lag by that much. `phase` is an open enum;
+        clients must treat unrecognized values as `unknown`. Returns 503 when
+        upstream Omni is unreachable, and likewise when the i3D OS catalog the
+        `upgrade` block needs does not answer, or when Omni's Talos version
+        catalog holds no qualified version — from the client's side those are
+        one outage and the response does not distinguish them. A quota service
+        that cannot be reached does NOT fail this read: the per-pool bounds
+        degrade to the configured max with `boundBy: none`.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterStatus'
+        '400':
+          $ref: '#/components/responses/MissingIdentity'
+        '403':
+          $ref: '#/components/responses/UserNotEnabled'
+        '404':
+          $ref: '#/components/responses/ClusterOrOmniClusterNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /v1/clusters/{id}/provisioning:
+    x-audience: public
+    parameters:
+      - $ref: '#/components/parameters/ClusterId'
+    get:
+      x-audience: public
+      x-permission: allowlisted-user
+      summary: Status of the cluster's create operation
+      operationId: getClusterProvisioning
+      tags:
+        - Status
+      description: |
+        The create operation's status resource, and nothing else: it reports
+        the create, never the cluster's later lifecycle. Read from the
+        cluster's stored record, never from Omni.
+
+        - `pending` while the create waits for the platform, `running` while
+          the cluster is being provisioned. Poll again after `Retry-After`.
+        - `succeeded` once provisioning completed, with `completedAt` and
+          `links.result`. It never changes after that, even if the cluster
+          later fails, so the response is cacheable for good.
+        - `failed` when the create failed before the cluster was ever
+          provisioned, with `problem` saying why. Terminal: create a new
+          cluster.
+
+        A cluster that is deleted answers 404, and so does one whose deletion
+        was requested before its provisioning completed: follow the delete's
+        `/deletion` resource instead.
+      responses:
+        '200':
+          description: OK
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/OperationRetryAfter'
+            Cache-Control:
+              $ref: '#/components/headers/OperationCacheControl'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OperationStatus'
+                  - properties:
+                      problem:
+                        description: |
+                          - `E040460` Provisioning failed: the platform could not
+                            provision the cluster. Not retryable; create a new
+                            cluster, or report it with the cluster `id`.
+                        allOf:
+                          - $ref: '#/components/schemas/Problem'
+                          - properties:
+                              code:
+                                enum:
+                                  - E040460
+        '400':
+          $ref: '#/components/responses/MissingIdentity'
+        '403':
+          $ref: '#/components/responses/UserNotEnabled'
+        '404':
+          $ref: '#/components/responses/ClusterNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /v1/clusters/{id}/deletion:
+    x-audience: public
+    parameters:
+      - $ref: '#/components/parameters/ClusterId'
+    get:
+      x-audience: public
+      x-permission: allowlisted-user
+      summary: Status of the cluster's delete operation
+      operationId: getClusterDeletion
+      tags:
+        - Status
+      description: |
+        The delete operation's status resource, and nothing else. Read from
+        the cluster's stored record, never from Omni, and still served after
+        the cluster itself answers 404.
+
+        - `running` from the moment the delete is recorded until the teardown
+          finishes. Poll again after `Retry-After`.
+        - `succeeded` once the teardown finished, with `completedAt`. It never
+          changes after that, so the response is cacheable for good. It stays
+          readable for the retention window (7 days by default) after
+          `completedAt`, then answers 404.
+        - `failed` when the teardown failed, with `problem` saying why. Unlike
+          every other `failed`, this one is not terminal: a repeat
+          `DELETE /v1/clusters/{id}` re-arms the teardown and the status goes
+          back to `running`. So it carries `Retry-After` and is not cached.
+
+        A cluster nobody asked to delete answers 404.
+      responses:
+        '200':
+          description: OK
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/OperationRetryAfter'
+            Cache-Control:
+              $ref: '#/components/headers/OperationCacheControl'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OperationStatus'
+                  - properties:
+                      problem:
+                        description: |
+                          - `E040470` Deletion failed: the platform could not
+                            tear the cluster down. Retryable: send the DELETE
+                            again, with the cluster's current `ETag`.
+                        allOf:
+                          - $ref: '#/components/schemas/Problem'
+                          - properties:
+                              code:
+                                enum:
+                                  - E040470
+        '400':
+          $ref: '#/components/responses/MissingIdentity'
+        '403':
+          $ref: '#/components/responses/UserNotEnabled'
+        '404':
+          $ref: '#/components/responses/ClusterNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /v1/clusters/{id}/backups:
+    x-audience: public
+    parameters:
+      - $ref: '#/components/parameters/ClusterId'
+    get:
+      x-audience: public
+      x-permission: allowlisted-user
+      summary: List the cluster's etcd snapshots
+      operationId: listClusterBackups
+      tags:
+        - Backups and upgrades
+      description: |
+        Returns one page of the cluster's etcd snapshots, newest first, read
+        from Omni on every request (never cached). `id` is Omni's own
+        identifier for the snapshot, `<omniClusterId>-<unixSeconds>`, and is
+        the string to quote when asking i3D to restore from it. The snapshot's
+        name inside the backup store is deliberately not exposed.
+
+        An empty `items` array means the cluster has no snapshots yet — a
+        cluster still being created has none, and neither does one whose
+        snapshots have all aged out of the backup store. It never means
+        backups are impossible: that is the 503 below.
+
+        Snapshots are not stored by flexkube, so a snapshot can disappear
+        between two pages of one walk. A `cursor` naming a snapshot that has
+        since aged out returns an empty page with no links, in either
+        direction, rather than restarting at the newest snapshot.
+      parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - name: cursor
+          in: query
+          description: Opaque pagination cursor, carried in a previous page's `links.next` or `links.prev`; follow those links rather than construct or decode one.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterBackups'
+        '400':
+          $ref: '#/components/responses/ListBadRequest'
+        '403':
+          $ref: '#/components/responses/UserNotEnabled'
+        '404':
+          $ref: '#/components/responses/ClusterOrOmniClusterNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ClusterBackupsUnavailable'
+  /v1/clusters/{id}/upgrades:
+    x-audience: public
+    parameters:
+      - $ref: '#/components/parameters/ClusterId'
+    post:
+      x-audience: public
+      x-permission: allowlisted-user
+      summary: Upgrade a cluster component now
+      operationId: createClusterUpgrade
+      tags:
+        - Backups and upgrades
+      description: |
+        Upgrades one component — `talos` or `kubernetes` — right now, to the
+        version flexkube already computed as this cluster's target, or to a
+        version the request names. The computed target is the
+        `upgrade.<component>.targetVersion` of `GET /v1/clusters/{id}/status`,
+        so an unnamed request applies the version that endpoint publishes.
+
+        Forcing the computed target is accepted under both upgrade policies: it
+        is not a claim on who chooses versions, so an `automatic` cluster can
+        pull a patch forward without leaving `automatic`. Naming a version is a
+        claim on who chooses, so it requires `manual` — see `version` on the
+        request body for what a named version must be.
+
+        Either way it ignores the maintenance window: a cluster reporting
+        `heldReason: outside-window` is accepted. It never ignores the i3D OS
+        catalog. A Talos version i3D cannot image would break the cluster's
+        next scale-up, autoscale or machine replacement, so an unnamed Talos
+        request on a `no-i3d-image` cluster is refused with 409, and a named
+        Talos version the catalog lacks is refused with 422. On a cluster
+        with managed Talos extensions turned on, a Talos target of 1.14 or
+        later with no build of one of them is refused with 409 too, named or
+        not, whatever Talos the cluster runs now (`heldReason:
+        extension-build-missing` when it is the computed target); and either component is
+        refused while those extensions are still rolling out
+        (`heldReason: extensions-converging`).
+
+        Acceptance is a spec write and nothing more: the target is written to
+        the cluster's version pin and the cluster's generation is bumped, which
+        is what hands the row to the reconciler. The 202 returns as soon as that
+        is committed and never waits on the rollout, which runs for hours —
+        follow it on the status endpoint. The body is what
+        `GET /v1/clusters/{id}` returns for the committed cluster, so the
+        accepted target is visible as the pin in the same answer.
+
+        Admission reads Omni live, through the same 15-minute cache the status
+        endpoint's `upgrade` block uses, so a rollout that started seconds ago
+        may not be visible yet. An Omni that cannot be reached returns 503 and
+        writes nothing rather than accepting blind.
+
+        Every refusal writes nothing at all — no pin, no generation bump, no
+        audit record — and every refusal is a safe retry, so the route takes no
+        `Idempotency-Key` and needs none. A repeat of an accepted request is
+        refused by the already-pinned or in-flight rule below.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateClusterUpgradeRequest'
+      responses:
+        '202':
+          description: Accepted. The target is now the cluster's pin; the rollout has not started yet.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ClusterETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cluster'
+        '400':
+          $ref: '#/components/responses/ClusterUpgradeBadRequest'
+        '403':
+          $ref: '#/components/responses/UserNotEnabled'
+        '404':
+          $ref: '#/components/responses/ClusterNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '409':
+          $ref: '#/components/responses/ClusterUpgradeConflict'
+        '422':
+          $ref: '#/components/responses/ClusterUpgradeVersionNotOffered'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+components:
+  securitySchemes:
+    gatewayApiKey:
+      x-audience: public
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: Checked by the API Gateway; the API itself never sees it.
+  parameters:
+    PageLimit:
+      x-audience: public
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+    ClusterId:
+      x-audience: public
+      name: id
+      in: path
+      required: true
+      description: The cluster's public identifier — a UUID (`public_id`). The internal database id is never exposed via the API.
+      schema:
+        type: string
+    IfMatch:
+      x-audience: public
+      name: If-Match
+      in: header
+      required: true
+      description: The cluster's current `ETag`, quotes included, as the last GET, create, PATCH or upgrade returned it. One or more tags, comma-separated; a weak tag (`W/"…"`) counts as its strong form, and `*` is refused. Absent returns 428, and a tag that is no longer current returns 412.
+      schema:
+        type: string
+    IdempotencyKey:
+      x-audience: public
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Optional client-generated idempotency token: 1-64 printable ASCII
+        characters (0x20-0x7E). Opaque — never parsed as a UUID or other
+        structured format.
+
+        **Invalid value.** When present and non-empty, an over-length value
+        or one containing a byte outside the printable-ASCII range returns
+        `400`.
+
+        **Absent header.** `POST /v1/clusters` and `DELETE /v1/clusters/{id}`
+        derive a key instead of rejecting the request, as lowercase hex
+        SHA-256 of:
+
+        ```
+        orgId + "\n" + method + "\n" + route + "\n" + raw request body
+        ```
+
+        - An explicitly sent, empty header value is indistinguishable from an
+          absent one and also derives — this is a property of how headers
+          work, not something the server special-cases.
+        - Derivation is those two routes only. `PATCH /v1/clusters/{id}` is a
+          desired-state write, where identical bytes do not mean an identical
+          request, so an absent header there records nothing and replays
+          nothing.
+
+        **Replay.** Replaying the same key — explicit or derived — with an
+        identical request (method + path + raw request body, byte-for-byte)
+        within the configured TTL (7 days by default) of first use returns the
+        stored response verbatim — same status and body — with the
+        `Idempotent-Replayed: true` response header. Because the match is on
+        raw bytes, automatic retry safety requires resending the exact same
+        body; a client that re-serializes the request between attempts
+        (different key order, whitespace) will not dedupe against its own
+        earlier attempt.
+
+        **Conflict.** Reusing the same key with a different request (different
+        method, path, or body) within the TTL returns `409`.
+
+        **Expiry.** Once the TTL has passed the key expires and reusing it is
+        treated as a first use — a new record is stored.
+
+        **Liveness of derived keys.** A replay served under a **derived** key
+        is additionally checked for liveness first: if the stored record's
+        cluster no longer exists, or has been asked to be gone — its deletion
+        requested, its teardown finished, or the `deleting` / `deleted` state
+        an older release wrote — the stored response is discarded and the
+        request executes fresh rather than replaying a response about a
+        cluster that is gone or going away. The intent is what the check
+        reads, so it fires from the moment the delete is accepted rather than
+        a sweep tick later.
+
+        **Explicit keys are snapshots.** The liveness check never applies when
+        the key was explicitly supplied — an explicit-key replay is always a
+        point-in-time snapshot: the cluster's state may have advanced since
+        the original request, so poll `GET /v1/clusters/{id}` for current
+        state rather than trusting the replayed body's `state`.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+        pattern: ^[\x20-\x7E]+$
+  headers:
+    ClusterETag:
+      x-audience: public
+      required: true
+      description: 'A strong validator for the cluster, derived from its spec generation and, once the cluster has had a `publicPorts` write, its ports revision. It changes when the cluster''s intent changes (a PATCH that changes a value, `publicPorts` included, an upgrade, an autoscaler or scheduled write) and holds while the platform converges the cluster, so a changing `state` does not change it. Opaque: compare it, never parse it. Its form changed with `publicPorts` (`"7"` became `"7.1"` after a ports write); a cluster that never had one keeps its tag.'
+      schema:
+        type: string
+        pattern: ^"[^"]+"$
+    WrittenClusterETag:
+      x-audience: public
+      description: 'The committed cluster''s ETag, as `#/components/headers/ClusterETag` describes it: a create returns the new cluster''s tag, a PATCH that changes a value moves it, and one whose values all equal what is stored returns the tag the cluster already had. Absent on a replay (`Idempotent-Replayed: true`): the replayed body is a snapshot of an earlier write, and a tag for the cluster as it is now would not describe it. Send a GET for the current tag.'
+      schema:
+        type: string
+        pattern: ^"[^"]+"$
+    IdempotentReplayed:
+      x-audience: public
+      description: Present and set to `true` only when this response was served verbatim from a stored idempotency record (a replay) rather than freshly computed; absent otherwise.
+      schema:
+        type: boolean
+    OperationRetryAfter:
+      x-audience: public
+      description: Seconds to wait before polling the status resource again. Present while the operation is not terminal, absent once it is.
+      schema:
+        type: string
+        pattern: ^[0-9]+$
+    OperationCacheControl:
+      x-audience: public
+      required: true
+      description: '`private, no-cache` while the operation is not terminal. Once it is terminal, `private` with a long `max-age` and `immutable`: the body never changes again. Always `private`, because the caller''s identity comes from gateway headers rather than `Authorization`, so a shared cache must not keep one organization''s status for another.'
+      schema:
+        type: string
+  responses:
+    ClusterNotFound:
+      x-audience: public
+      description: |
+        - `E000015` Cluster not found: no cluster with this id in the calling
+          organization. A cluster owned by another organization answers the
+          same.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E000015
+    ClusterOrOmniClusterNotFound:
+      x-audience: public
+      description: |
+        - `E000015` Cluster not found: no cluster with this id in the calling
+          organization. A cluster owned by another organization answers the
+          same, and so does a `deleted` one.
+        - `E040130` Cluster missing upstream: the cluster has an Omni cluster
+          recorded, and Omni holds none. Not retryable; report it.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E000015
+                      - E040130
+    PreconditionFailed:
+      x-audience: public
+      description: |
+        - `E040080` Precondition Failed: `If-Match` names no version the
+          resource holds now; it changed after the client read it. Nothing
+          was written. GET it again for the current `ETag` and decide whether
+          to resend.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040080
+    PreconditionRequired:
+      x-audience: public
+      description: |
+        - `E040070` Precondition Required: the write carried no `If-Match`, or
+          `If-Match: *`. Resend it with the `ETag` from a GET.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040070
+    UnsupportedMediaType:
+      x-audience: public
+      description: |
+        - `E000007` Unsupported Media Type: the request's `Content-Type` is
+          not the one this operation declares for its body, or is absent.
+          Resend the same body with the declared media type.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E000007
+    NotAcceptable:
+      x-audience: public
+      description: |
+        - `E040060` Not Acceptable: `Accept` rules out every media type this
+          operation responds with. Resend with the declared type, `*/*`, or
+          no `Accept`. Errors are always `application/problem+json`.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040060
+    ListBadRequest:
+      x-audience: public
+      description: |
+        - `E040030` Malformed cursor: `cursor` is not one this API issued.
+          Restart the walk without it.
+        - `E040050` Missing identity: `x-k-number` is absent or malformed.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040030
+                      - E040050
+    MissingIdentity:
+      x-audience: public
+      description: |
+        - `E040050` Missing identity: `x-k-number` is absent or malformed.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040050
+    UserNotEnabled:
+      x-audience: public
+      description: |
+        - `E040090` Forbidden: the caller is not enabled for this API.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040090
+    UpstreamUnavailable:
+      x-audience: public
+      description: |
+        - `E040480` Upstream unavailable: a dependency flexkube needs did not
+          answer in time, or the request ran out of time before it could
+          finish. Retryable; the `Retry-After` header says when.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040480
+    InternalError:
+      x-audience: public
+      description: |
+        - `E000001` Internal Server Error: an error the server did not
+          classify. Retryable.
+        - `E040500` Internal Server Error: a stored cluster record holds a value
+          this server cannot read. Not retryable; report it.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E000001
+                      - E040500
+    IdempotencyKeyReused:
+      x-audience: public
+      description: |
+        - `E040230` Idempotency key reused: this `Idempotency-Key` was already
+          used with a different request. Send a new key.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040230
+    DeleteClusterBadRequest:
+      x-audience: public
+      description: |
+        - `E040040` Invalid idempotency key: `Idempotency-Key` is over 64 bytes
+          or holds a byte outside printable ASCII.
+        - `E040050` Missing identity: `x-k-number` is absent or malformed.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040040
+                      - E040050
+    KubeconfigUnavailable:
+      x-audience: public
+      description: |
+        - `E040290` Cluster not provisioned: the cluster is `pending` or
+          `creating`, its deletion is not requested, and it has no Omni
+          cluster yet. Retryable once it is `active`.
+        - `E040300` No Omni cluster recorded: the cluster is `active`,
+          `failed` or `deleting`, or its deletion is requested, with no Omni
+          cluster recorded, and will not get one.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040290
+                      - E040300
+    ClusterUpgradeBadRequest:
+      x-audience: public
+      description: |
+        - `E000011` Invalid JSON: the body is not valid JSON.
+        - `E040010` Wrong member type: a member holds a JSON type this route
+          does not accept; `errors` names it.
+        - `E040050` Missing identity: `x-k-number` is absent or malformed.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E000011
+                      - E040010
+                      - E040050
+    PatchClusterConflict:
+      x-audience: public
+      description: |
+        The patch conflicts with the cluster's quota or state. Every one of
+        them applies nothing.
+
+        - `E040250` Quota exceeded: the whole new `max` the patch asks for
+          exceeds the quota of the cluster's payer; `detail` names the location and
+          instance type that was short.
+        - `E040260` Cluster not ready: the cluster is `pending` or `creating`
+          and its deletion is not requested. Retryable once it is `active`.
+        - `E040270` Cluster failed: the cluster is `failed`.
+        - `E040280` Cluster being deleted: the cluster is `deleting`, or it is
+          `pending`, `creating` or `active` with its deletion requested.
+        - `E040310` Removals outstanding: a pool named by a `replicas` write
+          still has machines accepted for removal, so its count cannot move off
+          the one already asked for until they are gone. Retryable.
+        - `E040320` Too few removable machines: a lowering of `replicas` names
+          more machines than the pool holds removable.
+        - `E040330` Pool changed during request: the pool's count moved while
+          the request was being served. Retryable.
+        - `E040340` Machine already being removed: a machine chosen for removal
+          is already accepted for removal. Retryable.
+        - `E040300` No Omni cluster recorded: an `active` cluster with no Omni
+          cluster recorded, so a lowering of `replicas` has no machine to
+          remove.
+        - `E040230` Idempotency key reused: this `Idempotency-Key` was already
+          used with a different request. Send a new key.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040250
+                      - E040260
+                      - E040270
+                      - E040280
+                      - E040310
+                      - E040320
+                      - E040330
+                      - E040340
+                      - E040300
+                      - E040230
+    CreateClusterConflict:
+      x-audience: public
+      description: |
+        - `E040250` Quota exceeded: the cluster's payer has reached its
+          cluster quota; `detail` describes which quota was exceeded.
+        - `E040530` No network: the cluster's payer has no network for its
+          servers to join, and a cluster needs one. Nothing was created. Send
+          the create again once the account has a network.
+        - `E040240` Cluster name taken: a cluster with this name already exists
+          in the organization.
+        - `E040230` Idempotency key reused: this `Idempotency-Key` was already
+          used with a different request. Send a new key.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040250
+                      - E040530
+                      - E040240
+                      - E040230
+    ClusterBackupsUnavailable:
+      x-audience: public
+      description: |
+        The snapshot listing could not be served.
+
+        - `E040480` Upstream unavailable: Omni is unreachable. Retryable.
+        - `E040490` Backup store unavailable: the Omni instance holds no usable
+          etcd backup store, which means no snapshot of this cluster exists or
+          can be taken. Retrying does not change it, and it is reported rather
+          than being flattened into an empty `items` array.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040480
+                      - E040490
+    ClusterUpgradeConflict:
+      x-audience: public
+      description: |
+        The upgrade conflicts with the cluster's state or with what Omni
+        offers. Every one of them writes nothing.
+
+        - `E040260` Cluster not ready: the cluster is `pending` or `creating`
+          and its deletion is not requested, so an upgrade would race a
+          lifecycle transition. Retryable.
+        - `E040270` Cluster failed: the cluster is `failed`.
+        - `E040280` Cluster being deleted: the cluster is `deleting`, or it is
+          `pending`, `creating` or `active` with its deletion requested.
+        - `E040300` No Omni cluster recorded: the cluster is `active` but has
+          no Omni cluster recorded, so there is nothing to upgrade against.
+        - `E040350` Version needs manual policy: the request names a `version`
+          on a cluster whose `upgradePolicy` is `automatic`, the policy the
+          customer moves off before choosing versions.
+        - `E040360` Version already pinned: the cluster already pins the
+          version that would be applied, so a duplicate click is not recorded
+          as an upgrade.
+        - `E040370` Rollout in flight: a rollout of the requested component is
+          in flight, and two upgrades cannot be stacked. Retryable.
+        - `E040380` Other rollout in flight: the *other* component has a
+          rollout in flight, and at most one runs per cluster. Retryable.
+        - `E040390` Upgrade outstanding: the requested component's pin names a
+          version Omni has not rolled out yet. A rollout Omni reports as
+          `failed` is exempt: its pin keeps the failed target and a fresh
+          force is the way out. Retryable.
+        - `E040400` Other upgrade outstanding: the same, for the other
+          component's pin. Retryable.
+        - `E040410` At track ceiling: an unnamed request on a cluster at its
+          track's ceiling, so there is no version to move to.
+        - `E040420` Other component first: an unnamed request where no version
+          this component could move to runs with the version the other
+          component is on, so the other one has to be upgraded first. A force
+          does not override it.
+        - `E040430` No i3D image: an unnamed Talos request where no version
+          Omni offers is in the i3D OS catalog, so a machine could not be
+          provisioned on it.
+        - `E040440` No upgrade status: an unnamed request where Omni holds no
+          upgrade status for this cluster, so it offers no version at all.
+          Retryable.
+        - `E040450` Current version unreadable: the version the cluster is on
+          cannot be read as a version, so no target can be computed from it.
+        - `E040510` Extension build missing: a Talos request whose target
+          version has no build of a system extension flexkube installs on
+          every node of a cluster on that version, such as `siderolabs/drbd`,
+          so upgrading would leave its nodes without it. Applies only to a target of Talos 1.14 or
+          later on a cluster with managed extensions turned on.
+        - `E040520` Extensions converging: the cluster's system extensions are
+          still rolling out, which reboots its nodes as an upgrade does, and
+          only one such rollout runs at a time. Applies to either component,
+          only on clusters whose extensions flexkube manages. Retryable; if it
+          has not cleared within the time a Talos upgrade of the cluster
+          usually takes, contact support.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040260
+                      - E040270
+                      - E040280
+                      - E040300
+                      - E040350
+                      - E040360
+                      - E040370
+                      - E040380
+                      - E040390
+                      - E040400
+                      - E040410
+                      - E040420
+                      - E040430
+                      - E040440
+                      - E040450
+                      - E040510
+                      - E040520
+    ClusterUpgradeVersionNotOffered:
+      x-audience: public
+      description: |
+        The request named a component or version this cluster cannot take.
+        Every one of them writes nothing.
+
+        - `E040140` Validation failed: `component` is not one of the two
+          accepted values; `errors` names the field.
+        - `E040170` Version not offered: Omni does not offer this cluster the
+          named `version`. Carries `offeredVersions`, the versions Omni does
+          offer above the one the cluster runs, so the request can be corrected
+          without a second lookup.
+        - `E040180` Version not provisionable: a Talos `version` Omni offers
+          but the i3D OS catalog lacks. Carries `provisionableVersions`, the
+          offered versions i3D can image.
+        - `E040190` Version not above current: the named `version` is at or
+          below the one the cluster runs, refused even when Omni offers it,
+          because flexkube does not downgrade.
+        - `E040200` No version offered: Omni offers this component no version
+          at all right now. Retryable.
+        - `E040210` No version above current: Omni offers nothing above the
+          version the cluster runs.
+        - `E040220` No version provisionable: i3D images none of the Talos
+          versions Omni offers above the current one.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  code:
+                    enum:
+                      - E040140
+                      - E040170
+                      - E040180
+                      - E040190
+                      - E040200
+                      - E040210
+                      - E040220
+  schemas:
+    CreateClusterUpgradeRequest:
+      x-audience: public
+      type: object
+      required:
+        - component
+      description: Which component to upgrade, and optionally which version to move it to. A property this schema does not name is ignored.
+      properties:
+        component:
+          type: string
+          enum:
+            - talos
+            - kubernetes
+          description: The upgrade component to move.
+        version:
+          type:
+            - string
+            - 'null'
+          minLength: 1
+          description: |
+            The exact version to move this component to, spelled as Omni
+            spells it. Absent runs the target flexkube computed, which is the
+            `upgrade.<component>.targetVersion` of
+            `GET /v1/clusters/{id}/status`.
+
+            A named version must be one Omni offers this cluster — the list
+            Omni has already filtered for upgrade path and for compatibility
+            with what the cluster runs. It may cross one minor whatever the
+            cluster's `track` says, because the track governs what flexkube
+            computes and a named version replaces that computation. A version
+            Omni does not offer is refused with 422 and the refusal carries the
+            offered list. A Talos version must also be in the i3D OS catalog,
+            or it is refused with 422 carrying the offered versions i3D can
+            image.
+
+            A version at or below the one the cluster runs is refused with 422
+            even when Omni offers it, because flexkube does not downgrade. That
+            includes the settled version while an upgrade is outstanding: a
+            revert is not a cancel. Re-sending the version the cluster already
+            pins is the exception, and gets the already-pinned 409.
+
+            Naming a version requires `upgradePolicy: manual`: the policy names
+            who chooses versions, so a customer who wants to choose one moves
+            to `manual` first. Under `automatic` a named version is refused
+            with 409.
+
+            A `version` of `null` is read as absent and runs the computed
+            target, exactly as an omitted property does: `null` is how a client
+            library spells an omitted optional, and an absent `version` has a
+            defined meaning here. That is this route's own reading and not an
+            API-wide rule — `PATCH /v1/clusters/{id}` follows RFC 7396, where a
+            `maintenanceWindow` of `null` clears the stored window.
+    MaintenanceWindow:
+      x-audience: public
+      type: object
+      required:
+        - days
+        - start
+        - durationMinutes
+        - timezone
+      description: |
+        Weekly maintenance window. `days` lists the weekdays the window applies
+        to, `start` is a 24h "HH:MM" time in the supplied IANA `timezone`, and
+        `durationMinutes` is how long the window stays open from that start.
+
+        A duration rather than an end time: the window gates the *start* of an
+        upgrade, and a reader that had to reconstruct a duration from an end
+        time would have to do it across midnight and across a DST boundary on
+        every tick. A window may run past midnight into the following day —
+        start "22:00" for 360 minutes needs no second window on the next day.
+
+        `timezone` is an IANA name and not a fixed offset, so the window stays
+        at the same local hour across the year. The minimum of 240 minutes
+        refuses at the boundary a window too short for any real upgrade to
+        begin in, rather than accepting one that silently never fires.
+      properties:
+        days:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            enum:
+              - mon
+              - tue
+              - wed
+              - thu
+              - fri
+              - sat
+              - sun
+        start:
+          type: string
+          pattern: ^([01]\d|2[0-3]):[0-5]\d$
+        durationMinutes:
+          type: integer
+          minimum: 240
+        timezone:
+          type: string
+    ScalingPolicy:
+      x-audience: public
+      type: string
+      enum:
+        - manual
+        - autoscaled
+      description: |
+        Names the actor that owns the cluster's node pool counts. One policy
+        governs every pool in the cluster.
+
+        `manual` — the customer sets the counts and nothing else moves them.
+        `autoscaled` — cluster-autoscaler owns them, and a customer write to a
+        count is refused rather than raced.
+
+        A worker pool created under `autoscaled` must send `replicas` equal to
+        its `min`, or the create is rejected with 422: the autoscaler boots the
+        pool at its floor and moves it from there.
+
+        An empty value on create is treated as `manual`. The retired spelling
+        `Default` is rejected like any other unknown value, with no alias and
+        no dual-accept: it named no actor at a point where a second actor can
+        own the counts. The capitalised spellings `Manual` and `Autoscaled`
+        are retired the same way. Any unaccepted value is rejected with 422.
+    UpgradePolicy:
+      x-audience: public
+      type: string
+      enum:
+        - automatic
+        - manual
+      description: |
+        Names the actor that owns the cluster's `talosVersion` and
+        `kubernetesVersion`, the way `scalingPolicy` names who owns pool counts.
+
+        The cluster status endpoint's `upgrade` block reads this field: it is
+        what makes a cluster that is behind report `heldReason: policy-manual`
+        rather than a target it will move to.
+
+        `automatic` — flexkube writes the versions, as far as the cluster's
+        `track` allows, and a customer may not name one.
+        `manual` — the customer names the versions and flexkube does not write
+        them. It defers indefinitely: nothing forces a cluster off a version that
+        has left support.
+
+        An omitted value on create is treated as `automatic`. On PATCH there is
+        no default: an omitted value keeps what is stored. The capitalised
+        spellings `Automatic` and `Manual` are refused with no alias. Any
+        unaccepted value is rejected with 422.
+    Track:
+      x-audience: public
+      type: string
+      enum:
+        - patch
+        - stable
+        - rapid
+      description: |
+        Bounds how far an automatic upgrade may carry the cluster across minor
+        versions. One track governs Talos and Kubernetes together, and it is
+        ignored under the `manual` upgrade policy.
+
+        The cluster status endpoint's `upgrade` block reads this field: it
+        bounds the `targetVersion` reported per component.
+
+        `patch` — stay on the cluster's current minor.
+        `stable` — allow one minor behind the newest qualified minor.
+        `rapid` — allow the newest qualified minor.
+
+        A cluster below its ceiling will move one minor at a time. `automatic` on
+        `patch` is the pair that will take CVE fixes without a minor jump.
+
+        `patch` is the only generally available track. `stable` and `rapid` are
+        refused with 403 `E040120` (Track not permitted) unless enabled for the
+        organization; an unaccepted value is still the 422.
+
+        An omitted value on create is treated as `patch`. On PATCH there is no
+        default: an omitted value keeps what is stored. Any unaccepted value is
+        rejected with 422.
+    NodePool:
+      x-audience: public
+      type: object
+      required:
+        - name
+        - role
+        - replicas
+        - min
+        - max
+        - instanceType
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 63
+          description: 'A DNS label, unique within the cluster. A worker pool may not be named `control-planes`: Omni gives that name to the control-plane pool''s machine set, so it is refused with 422 on `nodePools[i].name`.'
+        role:
+          type: string
+          enum:
+            - control-plane
+            - worker
+        replicas:
+          type: integer
+          minimum: 0
+        min:
+          type: integer
+          minimum: 0
+        max:
+          type: integer
+          minimum: 0
+        instanceType:
+          type: string
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+        allowScheduling:
+          type: boolean
+          default: false
+          description: Allow scheduling workloads on control-plane nodes. Honored only on the control-plane pool; silently ignored on worker pools. Set at cluster creation and immutable afterward.
+        contractId:
+          type: string
+          maxLength: 240
+          pattern: ^[A-Z0-9_\-.]{0,240}$
+          description: 'The FlexMetal contract this pool''s servers are requested against, on a control-plane or a worker pool. Absent or empty means on-demand, and an on-demand pool reads back without this member. Pools of one cluster may name different contracts, or none. Once the contract has no server left, the pool overflows to on-demand servers, billed at the on-demand price rather than the contract''s. Set at cluster creation and immutable afterward: a PATCH naming it is rejected with 422. A value outside the pattern, or a contract that gives the cluster''s payer no FlexMetal quota for the pool''s instance type at the cluster''s location, is rejected with 422 on `nodePools[i].contractId`. At creation a contract pool''s max is charged against its contract first; what the contract cannot hold, summed with every on-demand pool, is charged against on-demand quota.'
+    CreateNodePool:
+      x-audience: public
+      description: A node pool as a create names it; the members only a create takes sit beside NodePool's.
+      allOf:
+        - $ref: '#/components/schemas/NodePool'
+        - type: object
+          properties:
+            name:
+              type: string
+              maxLength: 56
+              description: At most 56 characters at create. A longer name is a 422 on `nodePools[i].name`. Pools created before this limit keep their names.
+    CreateClusterRequest:
+      x-audience: public
+      type: object
+      required:
+        - name
+        - location
+        - nodePools
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 63
+        location:
+          type: string
+          description: The FlexMetal location name, the `name` field of `GET /v3/flexMetal/location`. It must be a location where FlexKube is offered; any other is refused with 422, and the error names the offered ones.
+          example: 'EU: Montreuil 1'
+        nodePools:
+          type: array
+          minItems: 2
+          items:
+            $ref: '#/components/schemas/CreateNodePool'
+        talosVersion:
+          type: string
+          pattern: ^v?\d+\.\d+\.\d+
+        kubernetesVersion:
+          type: string
+          pattern: ^v?\d+\.\d+\.\d+
+        maintenanceWindow:
+          $ref: '#/components/schemas/MaintenanceWindow'
+        scalingPolicy:
+          $ref: '#/components/schemas/ScalingPolicy'
+        upgradePolicy:
+          $ref: '#/components/schemas/UpgradePolicy'
+          default: automatic
+        track:
+          $ref: '#/components/schemas/Track'
+          default: patch
+        publicPorts:
+          type:
+            - array
+            - 'null'
+          maxItems: 64
+          items:
+            $ref: '#/components/schemas/PublicPort'
+          description: The public ports the cluster needs, at most 64 entries. Absent or `null` declares none. Two entries may not overlap on one protocol.
+    PublicPort:
+      x-audience: public
+      type: object
+      required:
+        - port
+        - protocol
+      description: One public port or range that public traffic may reach on the cluster's LoadBalancer pool. A property this schema does not name is ignored. A `null` entry, or a `null` member inside one, returns 400.
+      properties:
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        endPort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: The last port of a range, at least `port`; absent for a single port. A range spans at most 1024 ports (`endPort - port + 1`).
+        protocol:
+          $ref: '#/components/schemas/PortProtocol'
+    PortProtocol:
+      x-audience: public
+      type: string
+      enum:
+        - TCP
+        - UDP
+      description: Case-sensitive, as Kubernetes spells it. The same number on TCP and UDP is two ports.
+    PatchNodePool:
+      x-audience: public
+      type: object
+      required:
+        - name
+      description: |
+        One entry of a pool shape patch, addressing an EXISTING pool by `name`.
+        Every count is optional: a field left out keeps its stored value, and
+        sending `0` is a value the server validates like any other. A name the
+        cluster does not have is rejected with 422 — never a silent no-op and
+        never an implicit pool creation. A property this schema does not name
+        is ignored, except `contractId`: a pool's contract is fixed at cluster
+        creation, so naming it, even with the stored value, is rejected with
+        422 on `nodePools[i].contractId`. Resizing a contract pool works as for
+        any pool.
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 63
+        replicas:
+          type: integer
+          minimum: 0
+        min:
+          type: integer
+          minimum: 0
+        max:
+          type: integer
+          minimum: 0
+    PatchClusterRequest:
+      x-audience: public
+      type: object
+      description: |
+        Pool shape, scaling policy, and the three upgrade statements
+        `upgradePolicy`, `track` and `maintenanceWindow`. Cluster name,
+        versions, the cluster's location and a pool's instance type are not
+        writable through this route, and it neither adds, removes nor renames a
+        pool. A node pool has no location of its own.
+
+        Every field is optional and a request names only what it changes: a
+        field left out keeps its stored value, and the defaults the create body
+        applies do not apply here. A supplied `maintenanceWindow` replaces the
+        stored one whole, as the second departure below describes.
+
+        An empty body, and one whose values equal what is stored, are both
+        accepted: this is a desired-state write and a converging client has to
+        be able to re-send. A property this schema does not name is ignored,
+        as on every write route.
+
+        A `null` follows RFC 7396 JSON Merge Patch: it removes the member, which
+        only `maintenanceWindow` can be without.
+
+        - `maintenanceWindow`: `null` clears the stored window. Clearing is a
+          spec write like any other: it bumps the generation and is recorded in
+          the audit trail. Clearing a window the cluster does not have writes
+          nothing.
+        - `scalingPolicy`, `upgradePolicy`, `track`: a cluster always holds
+          one, so `null` is refused with 422 naming the field.
+        - `nodePools`, and an entry's `name`, `replicas`, `min` or `max`: `null`
+          is refused with 422 naming the field.
+        - `publicPorts`: `null` is refused with 422; send `[]` to clear the
+          list. A `null` entry, or a `null` member of an entry, returns 400.
+
+        This route departs from RFC 7396 in two places, both on purpose:
+
+        - `nodePools`: merge patch replaces an array whole; here the array is
+          merged by pool `name` instead: each entry patches the pool it names,
+          and a pool left out of the array is unchanged. Replacing the array
+          whole would make a one-pool change restate every pool, and a pool
+          missing from it would read as a removal this route does not have.
+        - `maintenanceWindow`: merge patch merges an object member by member;
+          here a supplied window replaces the stored one whole, so all four of
+          `days`, `start`, `durationMinutes` and `timezone` are required. A
+          window is validated as one unit, against the same rules a create
+          takes, and its members only mean something together: a new `start`
+          merged onto a stored `timezone` the client did not restate would
+          validate, and write, a window nobody sent. Omitting a member is
+          refused with 422 rather than filled from the stored window.
+      properties:
+        scalingPolicy:
+          $ref: '#/components/schemas/ScalingPolicy'
+        upgradePolicy:
+          $ref: '#/components/schemas/UpgradePolicy'
+        track:
+          $ref: '#/components/schemas/Track'
+        maintenanceWindow:
+          oneOf:
+            - $ref: '#/components/schemas/MaintenanceWindow'
+            - type: 'null'
+        nodePools:
+          type: array
+          items:
+            $ref: '#/components/schemas/PatchNodePool'
+        publicPorts:
+          type: array
+          maxItems: 64
+          items:
+            $ref: '#/components/schemas/PublicPort'
+          description: Replaces the declared list whole, as merge patch replaces an array; `[]` clears it. Absent keeps the stored list.
+    Cluster:
+      x-audience: public
+      type: object
+      required:
+        - id
+        - name
+        - location
+        - nodePools
+        - state
+        - scalingPolicy
+        - upgradePolicy
+        - track
+        - createdAt
+        - updatedAt
+        - publicPorts
+        - links
+      properties:
+        id:
+          type: string
+          description: Public UUID identifier for the cluster (`public_id`); the internal database id is never exposed.
+        name:
+          type: string
+        location:
+          type: string
+          description: 'The location''s display name as resolved at create: the `name` field of `GET /v3/flexMetal/location` (e.g. "EU: Frankfurt").'
+        nodePools:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodePool'
+        state:
+          type: string
+          enum:
+            - pending
+            - creating
+            - active
+            - deleting
+            - deleted
+            - failed
+          description: The reconciler's observation of the cluster's lifecycle, not the customer's intent; `active` is the steady state. It moves on the reconciler's tick, so after a 202 DELETE a GET may report `active` for up to one sweep interval while `deletionRequestedAt` is already set. Distinct from the per-node `ready` boolean (Kubernetes node readiness) and from the observed `phase` in the status response.
+        lastError:
+          type:
+            - string
+            - 'null'
+        omniClusterId:
+          type:
+            - string
+            - 'null'
+        talosVersion:
+          type: string
+          pattern: ^v?\d+\.\d+\.\d+
+        kubernetesVersion:
+          type: string
+          pattern: ^v?\d+\.\d+\.\d+
+        ciliumVersion:
+          type: string
+          readOnly: true
+          description: Cilium CNI version pinned at cluster creation; server-resolved, clients cannot set this.
+        maintenanceWindow:
+          oneOf:
+            - $ref: '#/components/schemas/MaintenanceWindow'
+            - type: 'null'
+        scalingPolicy:
+          $ref: '#/components/schemas/ScalingPolicy'
+        upgradePolicy:
+          $ref: '#/components/schemas/UpgradePolicy'
+          default: automatic
+        track:
+          $ref: '#/components/schemas/Track'
+          default: patch
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        reconciledAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        deletionRequestedAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When deletion was requested; the intent half of the pair whose outcome half is `deletedAt`. Null until a delete is recorded through the API.
+        deletedAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        publicPorts:
+          type: array
+          maxItems: 64
+          items:
+            $ref: '#/components/schemas/PublicPort'
+          description: The declared public ports, `[]` when none, sorted lowest port first and TCP before UDP on one number. The order a list is sent in is not kept, so resending it in another order changes nothing. What is open is not shown here.
+        links:
+          $ref: '#/components/schemas/ClusterLinks'
+    ClusterLinks:
+      x-audience: public
+      type: object
+      required:
+        - self
+      properties:
+        self:
+          type: string
+          format: uri-reference
+          description: 'The cluster''s canonical URL, relative to the API host: `/v1/clusters/{id}`.'
+        status:
+          type: string
+          format: uri-reference
+          description: 'Only on the response that started an operation: that operation''s status resource, `/v1/clusters/{id}/provisioning` on a create, `/v1/clusters/{id}/deletion` on a delete.'
+    OperationStatus:
+      x-audience: public
+      description: 'One asynchronous operation''s status resource: `/provisioning` for a create, `/deletion` for a delete. `status` is the operation''s, not the cluster''s `state` and not the observed `phase`. A terminal status (`succeeded`, `failed`, `cancelled`) and the body around it never change, unless the operation''s own description names an exception.'
+      type: object
+      required:
+        - status
+        - createdAt
+        - updatedAt
+        - links
+      properties:
+        status:
+          type: string
+          enum:
+            - pending
+            - running
+            - succeeded
+            - failed
+            - cancelled
+          description: '`pending` before work starts, `running` while it is under way, then one of the terminal `succeeded`, `failed` or `cancelled`.'
+        createdAt:
+          type: string
+          format: date-time
+          description: When the operation was requested.
+        updatedAt:
+          type: string
+          format: date-time
+          description: When the operation last changed; equal to `completedAt` once terminal.
+        completedAt:
+          type: string
+          format: date-time
+          description: When the operation reached its terminal status. Absent until then.
+        problem:
+          $ref: '#/components/schemas/Problem'
+          description: Why the operation failed. Present only when `status` is `failed`.
+        links:
+          $ref: '#/components/schemas/OperationStatusLinks'
+    OperationStatusLinks:
+      x-audience: public
+      type: object
+      required:
+        - self
+        - status
+      properties:
+        self:
+          type: string
+          format: uri-reference
+          description: This status resource.
+        status:
+          type: string
+          format: uri-reference
+          description: This status resource; the URL a poller follows.
+        result:
+          type: string
+          format: uri-reference
+          description: 'What the operation produced, once it succeeded and there is one: the cluster, for a create. Absent otherwise.'
+    ListClustersResponse:
+      x-audience: public
+      type: object
+      required:
+        - items
+        - links
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Cluster'
+        links:
+          $ref: '#/components/schemas/PageLinks'
+    PageLinks:
+      x-audience: public
+      description: Links to a list's neighbouring pages, as relative URLs that keep the request's `limit` and filters. Follow them as given.
+      type: object
+      properties:
+        next:
+          type: string
+          format: uri-reference
+          description: The next page. Absent on the last page.
+        prev:
+          type: string
+          format: uri-reference
+          description: The previous page. Absent on the first page.
+    ClusterBackup:
+      x-audience: public
+      type: object
+      required:
+        - id
+        - createdAt
+        - size
+      properties:
+        id:
+          type: string
+          description: Omni's own snapshot identifier, `<omniClusterId>-<unixSeconds>`.
+        createdAt:
+          type: string
+          format: date-time
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Snapshot size in bytes.
+    ClusterBackups:
+      x-audience: public
+      type: object
+      required:
+        - items
+        - links
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ClusterBackup'
+        links:
+          $ref: '#/components/schemas/PageLinks'
+    MachineCounts:
+      x-audience: public
+      type: object
+      required:
+        - healthy
+        - total
+      properties:
+        healthy:
+          type: integer
+          description: Machines whose Kubernetes node is Ready.
+        total:
+          type: integer
+          description: Machines Omni reports for the cluster or group.
+    ClusterStatusNode:
+      x-audience: public
+      type: object
+      required:
+        - name
+        - stage
+        - ready
+      properties:
+        name:
+          type: string
+          description: |
+            Machine name — the MachineRequest name assigned at provisioning, identical to the Kubernetes node name after join. Empty while the name is not yet resolvable. Never an Omni machine UUID.
+        stage:
+          type: string
+          x-extensible-enum: true
+          enum:
+            - provisioning
+            - booting
+            - installing
+            - configuring
+            - running
+            - upgrading
+            - rebooting
+            - shuttingdown
+            - destroying
+            - unknown
+          description: |
+            Open enum: provisioning | booting | installing | configuring | running | upgrading | rebooting | shuttingdown | destroying | unknown. New values may be added; treat unrecognized values as unknown.
+        ready:
+          type: boolean
+          description: |
+            Kubernetes node Ready condition; false until the node has joined.
+    ClusterStatusGroup:
+      x-audience: public
+      type: object
+      required:
+        - phase
+        - machines
+        - nodes
+      properties:
+        phase:
+          type: string
+          x-extensible-enum: true
+          enum:
+            - provisioning
+            - running
+            - destroying
+            - unknown
+          description: |
+            Open enum: provisioning | running | destroying | unknown. New values may be added; treat unrecognized values as unknown.
+        machines:
+          $ref: '#/components/schemas/MachineCounts'
+        nodes:
+          type: array
+          description: |
+            One entry per machine, from the moment provisioning starts. healthy/total always equal the number of ready nodes and the array length.
+          items:
+            $ref: '#/components/schemas/ClusterStatusNode'
+    ClusterStatusNodePool:
+      x-audience: public
+      allOf:
+        - $ref: '#/components/schemas/ClusterStatusGroup'
+        - type: object
+          required:
+            - name
+            - configuredMax
+            - effectiveMax
+            - boundBy
+            - driftedAbove
+          properties:
+            name:
+              type: string
+              description: |
+                flexkube nodePool name (maps 1:1 to an Omni MachineSet).
+            configuredMax:
+              type: integer
+              description: |
+                The pool's ceiling as configured on the cluster — the `max` a create or patch wrote.
+            effectiveMax:
+              type: integer
+              description: |
+                The ceiling the pool may currently grow to: the lower of configuredMax and the pool's current target plus the remaining quota of the cluster's payer at this pool's location and instance type, floored at the pool's `min` so it is never below it. It is not a static share of the quota — it moves as the payer's usage moves, and as this pool's own target does. Computed live per request and never persisted. The autoscaler is told the result of the same arithmetic, recomputed each time it asks but over a cached view of the quota rows, so its number can trail this one — and while fm-inventory is unreachable it keeps serving that cached clamp where this field reports configuredMax unclamped.
+            boundBy:
+              type: string
+              x-extensible-enum: true
+              enum:
+                - none
+                - quota
+              description: |
+                Open enum: none | quota. Names a constraint only when effectiveMax is below configuredMax; `none` is the steady state. New values may be added; treat unrecognized values as a constraint you do not know about. While quota cannot be read, the pool reports its configured max unclamped with `none`.
+            driftedAbove:
+              type: string
+              x-extensible-enum: true
+              enum:
+                - none
+                - out-of-band
+                - removal-stalled
+              description: |
+                Open enum: none | out-of-band | removal-stalled. `out-of-band` means the pool holds more machines than its own bookkeeping accounts for — typically one added directly through the Omni UI. flexkube reports such a machine rather than destroying it, so it stays billed and visible here until someone removes it. Machines already being torn down are not counted, so a scale-in in progress is not drift. `none` is the steady state, and covers a pool still growing towards its target. Computed live per request and never persisted, and independent of `boundBy` — a pool can be quota-bound and drifted at once. New values may be added; treat unrecognized values as drift of a kind you do not know about. One is already named but not yet reported: `removal-stalled`, a removal abandoned at its 30-minute budget, which leaves the pool sitting exactly at its own bookkeeping and so currently reads as `none`.
+    ClusterStatus:
+      x-audience: public
+      type: object
+      required:
+        - phase
+        - machines
+        - controlPlane
+        - nodePools
+        - loadBalancer
+        - ports
+      properties:
+        phase:
+          type: string
+          x-extensible-enum: true
+          enum:
+            - provisioning
+            - running
+            - destroying
+            - unknown
+          description: |
+            Open enum: provisioning | running | destroying | unknown. New values may be added; treat unrecognized values as unknown.
+        machines:
+          $ref: '#/components/schemas/MachineCounts'
+        controlPlane:
+          allOf:
+            - $ref: '#/components/schemas/ClusterStatusGroup'
+          description: |
+            The control-plane machine group. A top-level object, not a nodePools entry.
+        nodePools:
+          type: array
+          description: One entry per flexkube nodePool.
+          items:
+            $ref: '#/components/schemas/ClusterStatusNodePool'
+        upgrade:
+          allOf:
+            - $ref: '#/components/schemas/ClusterStatusUpgrade'
+          description: |
+            Where the cluster's two upgrade components stand. Absent for a cluster Omni holds nothing for — one not provisioned yet, and one already gone — because neither has a rollout to report and an empty block would read as "up to date".
+        loadBalancer:
+          $ref: '#/components/schemas/ClusterStatusLoadBalancer'
+        ports:
+          type: array
+          description: |
+            Every public port interval FlexKube tracks for the cluster, lowest port first, `[]` when none. Declared ports are merged into non-overlapping intervals per protocol, so an item may cover more than one declared entry. Read from FlexKube's store, not from GLAD.
+          items:
+            $ref: '#/components/schemas/ClusterStatusPort'
+    ClusterStatusPort:
+      x-audience: public
+      type: object
+      required:
+        - port
+        - endPort
+        - protocol
+        - state
+        - sources
+        - updatedAt
+      properties:
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        endPort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: The interval's last port; equal to `port` for a single port.
+        protocol:
+          $ref: '#/components/schemas/PortProtocol'
+        state:
+          type: string
+          x-extensible-enum: true
+          enum:
+            - requested
+            - pending
+            - open
+            - closing
+            - rejected
+            - unavailable
+          description: |
+            Open enum: requested | pending | open | closing | rejected | unavailable. `requested` is not yet handed to anyone; `pending` is handed off and awaiting an answer; `open` lets traffic through; `closing` was removed and may still be open; `rejected` was declined, see `reason`; `unavailable` means the cluster has no pool on an internet prefix to open it on. New values may be added.
+        sources:
+          type: array
+          items:
+            type: string
+          description: |
+            Every source that wants a port in the interval, sorted: `declared` for the cluster's `publicPorts`. A `service:<namespace>/<name>` source appears within one observation interval (`RECONCILER_SERVICE_OBSERVATION_INTERVAL`, default 5 minutes) of a LoadBalancer Service getting an address on the cluster's pool, and goes as long after the Service does. Empty while a removal is still being worked.
+        updatedAt:
+          type: string
+          format: date-time
+          description: |
+            When the interval last changed: its state, its `reason`, or its span when a neighbouring port was added or removed.
+        reason:
+          type: string
+          description: Why the interval was declined. Present only when `state` is `rejected`.
+    ClusterStatusLoadBalancer:
+      x-audience: public
+      type: object
+      required:
+        - state
+        - addresses
+      description: |
+        The public IPs reserved for the cluster's LoadBalancer Services, and whether a Service holds each. Read from what FlexKube last observed in the cluster, which it does every few minutes, not from the cluster on this request: `observedAt` says when. The pool holds two spare IPs beyond the LoadBalancer Services, so a new Service normally gets one at once; a Service still `<pending>` after `observedAt` has moved on is waiting for the pool to grow, or, when `state` is `exhausted`, for an IP to free up.
+      properties:
+        state:
+          type: string
+          x-extensible-enum: true
+          enum:
+            - none
+            - reserved
+            - exhausted
+          description: |
+            Open enum: none | reserved | exhausted. `none` is a cluster with no pool: pools not enabled for it, on a private VLAN without private-prefix pools enabled, or not reserved yet. `exhausted` is a pool with no free IP whose customer prefix has none left to add, so a new Service stays `<pending>` until one frees up; `addresses` lists what was reserved. A full prefix while the pool still has a free IP reads `reserved`. New values may be added; treat unrecognized values as `none`.
+        addresses:
+          type: array
+          description: |
+            The reserved IPs a Service can be given. Empty when `state` is `none`. An IP being returned to the prefix is not listed.
+          items:
+            $ref: '#/components/schemas/ClusterStatusLoadBalancerAddress'
+        observedAt:
+          type: string
+          format: date-time
+          description: |
+            When FlexKube last read which IPs the cluster's Services hold. Absent until it first has.
+    ClusterStatusLoadBalancerAddress:
+      x-audience: public
+      type: object
+      required:
+        - address
+      properties:
+        address:
+          type: string
+          description: An IPv4 or IPv6 address.
+          example: 89.104.175.200
+        inUse:
+          type: boolean
+          description: |
+            Whether a Service held this IP when `observedAt` was taken. Absent while `observedAt` is.
+    ClusterStatusUpgrade:
+      x-audience: public
+      type: object
+      required:
+        - talos
+        - kubernetes
+      description: |
+        The two upgrade components, reported independently: a Talos rollout and a Kubernetes rollout are never conflated into one answer. Computed per request from Omni and the i3D OS catalog, and never persisted — there is no observed-version field on the cluster resource. Those reads are cached for up to 15 minutes, so a rollout that started inside the last quarter hour may still be reported by the `phase` and `currentVersion` that preceded it; poll for that long before concluding an upgrade did not start. An unreachable Omni, an i3D OS catalog that does not answer, and an Omni Talos catalog holding no qualified version all return 503 for the whole endpoint rather than a partial or optimistic block: a catalog with nothing qualified would collapse every track ceiling and report a cluster that is behind as having nothing to upgrade.
+      properties:
+        talos:
+          $ref: '#/components/schemas/ClusterStatusUpgradeComponent'
+        kubernetes:
+          $ref: '#/components/schemas/ClusterStatusUpgradeComponent'
+    ClusterStatusUpgradeComponent:
+      x-audience: public
+      type: object
+      required:
+        - phase
+        - currentVersion
+      properties:
+        phase:
+          type: string
+          x-extensible-enum: true
+          enum:
+            - unknown
+            - upgrading
+            - done
+            - failed
+            - reverting
+            - updating-machine-schematics
+            - unrecognized
+          description: |
+            Omni's rollout phase for this component. Open enum: unknown | upgrading | done | failed | reverting | updating-machine-schematics | unrecognized. `unknown` covers a cluster Omni holds no observation for; `unrecognized` is a phase this build has no name for, and is deliberately distinct from `unknown` so a live rollout is never reported as one that never started. New values may be added; treat unrecognized values as a phase you do not know about.
+        currentVersion:
+          type: string
+          description: |
+            The last version this component fully settled on — never the version a rollout in flight is moving to. Empty for a cluster whose version was never pinned.
+        targetVersion:
+          type: string
+          description: |
+            The version flexkube would move this component to next, as Omni offered it. Absent when the component is at the ceiling its `track` allows, and absent when a blocker means there is nothing it could move to.
+        step:
+          type: string
+          description: |
+            Omni's progress narration while a rollout runs. Absent otherwise.
+        error:
+          type: string
+          description: |
+            Omni's message when the rollout failed, so a stuck or failed upgrade carries the fact into a support ticket. Absent otherwise. A failed rollout does not make the cluster's own `phase` anything but `running`: a failed upgrade is not an unconverged cluster.
+        heldReason:
+          type: string
+          x-extensible-enum: true
+          enum:
+            - outside-window
+            - policy-manual
+            - no-i3d-image
+            - incompatible-kubernetes
+            - rollout-in-flight
+            - preflight-refused
+            - extensions-converging
+            - extension-build-missing
+          description: |
+            Open enum: outside-window | policy-manual | no-i3d-image | incompatible-kubernetes | rollout-in-flight | preflight-refused | extensions-converging | extension-build-missing. `preflight-refused` is Kubernetes only: Omni's upgrade preflight found that the cluster's own resources would not survive `targetVersion`, and `heldDetail` says why. `extensions-converging` is the cluster's system extensions still rolling out to its nodes, which reboots them as an upgrade does, so no upgrade starts until every node runs them; if it has not cleared within the time a Talos upgrade of the cluster usually takes, contact support. Omni reports that rollout as Talos `phase: updating-machine-schematics`, which then carries `extensions-converging` rather than reading as a Talos rollout. `extension-build-missing` is Talos only: `targetVersion` has no build of a system extension flexkube installs on every node of a cluster on that version, so upgrading would leave the nodes without it, and the cluster stays where it is until that build is published. Present only when the component is behind and nothing is proceeding, naming the specific blocker. Absent while a rollout is proceeding, except the extensions rollout above, which carries `extensions-converging`; absent when there is nothing to upgrade — read it together with `targetVersion`, which says which of the two an absent reason means. New values may be added; treat unrecognized values as a blocker you do not know about.
+        heldDetail:
+          type: string
+          description: |
+            Omni's own reason, verbatim, when `heldReason` is `preflight-refused` — for example the API a workload still uses that `targetVersion` removes. Absent under every other reason. While a newer minor is refused, flexkube keeps applying patches of the current minor.
+    Problem:
+      x-audience: public
+      type: object
+      required:
+        - type
+        - title
+        - status
+        - code
+        - traceId
+        - retryable
+      properties:
+        type:
+          type: string
+          format: uri
+          description: |
+            The URL of the documentation page for `code`: the base
+            `https://docs.i3d.net/api/errors/` followed by the code, for example
+            `https://docs.i3d.net/api/errors/E000015`.
+        title:
+          type: string
+          description: |
+            A short summary of the error class. Its wording may change; match
+            on `code`, never on `title` or `detail`.
+        status:
+          type: integer
+        code:
+          type: string
+          pattern: ^E[0-9]{6}$
+          description: |
+            The stable, machine-readable code of the error class: `E` and six
+            digits. A code keeps its status and meaning for as long as it is
+            issued, and its digits carry no meaning. Each response below lists
+            the codes it can return.
+        retryable:
+          type: boolean
+          description: |
+            Whether the same request, unchanged, can succeed later with no
+            action by the caller: time, a rollout finishing or a dependency
+            coming back clears it. `false` means the request, the cluster or
+            something outside flexkube has to change first.
+        detail:
+          type: string
+        instance:
+          type: string
+          description: The request URI, query string included, such as `/v1/clusters/3f2a…`.
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+        offeredVersions:
+          type: array
+          items:
+            type: string
+          description: |
+            The versions Omni offers this cluster for the requested component
+            above the one it runs, so a caller who named one it does not hold
+            can correct the request without a second lookup.
+
+            Carried by the forced-upgrade `E040170` 422 and by no other
+            problem: it is absent everywhere else, including on the other 422s
+            of that same route.
+        provisionableVersions:
+          type: array
+          items:
+            type: string
+          description: |
+            The Talos versions Omni offers this cluster above the one it runs
+            that the i3D OS catalog can image. Carried by the forced-upgrade
+            `E040180` 422 and by no other problem.
+        traceId:
+          type: string
+          description: |
+            OpenTelemetry trace ID (W3C traceparent, 32 hex chars).
+            Use to look up this request in the distributed tracing backend.
+            Always present; empty when the request carried no trace.
+        requestId:
+          type: string
+          description: |
+            Gateway-issued correlation ID echoed from the `X-Request-Id`
+            response header. Use this value when reporting an issue —
+            it appears in the API Gateway access logs.
