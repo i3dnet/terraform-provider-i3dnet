@@ -92,6 +92,8 @@ You can raise `max` but not lower it. Under `scaling_policy = "autoscaled"`, clu
 
 ## Upgrades
 
+FlexKube upgrades clusters by itself, inside the maintenance window. If you set the cluster's version yourself, the next plan after such an upgrade would try to move the cluster back to your older version, and FlexKube refuses downgrades. That is why the version you set is a minimum (`min_talos_version`, `min_kubernetes_version`), and the version the cluster actually runs (`talos_version`, `kubernetes_version`) is reported by FlexKube and never causes a difference in the plan.
+
 With `upgrade_policy = "automatic"` (the default), FlexKube upgrades the cluster inside its `maintenance_window`, as far as `track` allows. The cluster's versions in `talos_version` and `kubernetes_version` follow, and the plan stays empty. Without a `maintenance_window`, the cluster still upgrades automatically, inside i3D.net's default window; set one to choose when.
 
 To choose versions yourself, set `upgrade_policy = "manual"` and raise `min_talos_version` or `min_kubernetes_version`. Raise one per `apply`: FlexKube upgrades one component at a time. The `apply` waits until the cluster runs the new version, and fails if the rollout fails. The status it reads can lag up to 15 minutes behind the cluster, and a rollout reboots every node one at a time, so for a large cluster raise `timeouts.update`. If the wait times out, the upgrade still continues; follow it with the status data source.
