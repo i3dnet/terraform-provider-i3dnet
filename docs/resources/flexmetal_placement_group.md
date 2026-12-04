@@ -64,7 +64,7 @@ output "worker_racks" {
 ### Required
 
 - `name` (String) Placement group name, 1 to 64 characters.
-- `strategy` (String) `spread` or `cluster`. Changing it replaces the group.
+- `strategy` (String) `spread` or `cluster`. Changing it replaces the group, and with it every server created into the group: their `placement_group_id` changes.
 
 ### Optional
 

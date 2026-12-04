@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"terraform-provider-i3dnet/internal/one_api"
 
@@ -111,10 +112,11 @@ func (r *flexmetalPlacementGroupResource) Schema(_ context.Context, _ resource.S
 				Validators:          []validator.String{stringvalidator.LengthBetween(1, 64)},
 			},
 			"strategy": schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "`spread` or `cluster`. Changing it replaces the group.",
-				Validators:          []validator.String{stringvalidator.OneOf(strategySpread, strategyCluster)},
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Required: true,
+				MarkdownDescription: "`spread` or `cluster`. Changing it replaces the group, and with it every " +
+					"server created into the group: their `placement_group_id` changes.",
+				Validators:    []validator.String{stringvalidator.OneOf(strategySpread, strategyCluster)},
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"min_racks": schema.Int64Attribute{
 				Optional:            true,
@@ -162,11 +164,12 @@ func (r *flexmetalPlacementGroupResource) ValidateConfig(ctx context.Context, re
 	}
 
 	strategy := data.Strategy.ValueString()
-	if strategy == strategyCluster && !data.MinRacks.IsNull() {
+	// An unknown value may still turn out null.
+	if strategy == strategyCluster && !data.MinRacks.IsNull() && !data.MinRacks.IsUnknown() {
 		resp.Diagnostics.AddAttributeError(path.Root("min_racks"), "Invalid placement group",
 			"min_racks is for the spread strategy only.")
 	}
-	if strategy == strategySpread && !data.Strict.IsNull() {
+	if strategy == strategySpread && !data.Strict.IsNull() && !data.Strict.IsUnknown() {
 		resp.Diagnostics.AddAttributeError(path.Root("strict"), "Invalid placement group",
 			"strict is for the cluster strategy only.")
 	}
@@ -291,7 +294,10 @@ func placementGroupToModel(ctx context.Context, g *one_api.PlacementGroup, data 
 	var diags diag.Diagnostics
 
 	data.ID = types.StringValue(g.ID)
-	data.Name = types.StringValue(g.Name)
+	// The API trims the name: keep the configured one unless the group was renamed meanwhile.
+	if data.Name.IsNull() || data.Name.IsUnknown() || strings.TrimSpace(data.Name.ValueString()) != g.Name {
+		data.Name = types.StringValue(g.Name)
+	}
 	data.Strategy = types.StringValue(g.Strategy)
 	data.MinRacks = types.Int64PointerValue(g.MinRacks)
 	data.Strict = types.BoolPointerValue(g.Strict)

@@ -32,6 +32,10 @@ func (f *fakeOneAPI) handlePlacementGroup(w http.ResponseWriter, r *http.Request
 		raw, _ := json.Marshal(body)
 		f.groupRequests = append(f.groupRequests, r.Method+" "+string(raw))
 	}
+	// Metalworks trims every string input.
+	if name, ok := body["name"].(string); ok {
+		body["name"] = strings.TrimSpace(name)
+	}
 
 	if r.Method == http.MethodPost {
 		id = fmt.Sprintf("01a1d491-9673-706d-97f2-%012d", len(f.groups)+1)
@@ -263,6 +267,32 @@ func TestPlacementGroupClusterStrictThroughTheProvider(t *testing.T) {
 					resource.TestCheckResourceAttr(name, "strict", "true"),
 					func(*terraform.State) error { return expectRequest(api, `PATCH {"strict":true}`) },
 				),
+			},
+		},
+	})
+}
+
+// The API trims the name: the configured name stays in state, and a rename outside Terraform still shows as a diff.
+func TestPlacementGroupNameIsKeptAsConfigured(t *testing.T) {
+	api, srv := newFakeOneAPI(t)
+	const name = "i3dnet_flexmetal_placement_group.g"
+	config := placementGroupConfig(srv.URL, "name = \"web \"\n strategy = \"spread\"")
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config, Check: resource.TestCheckResourceAttr(name, "name", "web ")},
+			{
+				PreConfig: func() {
+					api.mu.Lock()
+					defer api.mu.Unlock()
+					api.groups["01a1d491-9673-706d-97f2-000000000001"]["name"] = "renamed"
+				},
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(name, plancheck.ResourceActionUpdate)},
+				},
+				Check: resource.TestCheckResourceAttr(name, "name", "web "),
 			},
 		},
 	})
