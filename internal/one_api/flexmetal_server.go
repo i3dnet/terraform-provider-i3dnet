@@ -31,6 +31,8 @@ type CreateServerReq struct {
 	Overflow          bool     `json:"overflow"`
 	// Networks is left out when nil; an empty list is sent as [] (One API refuses it with a clear message).
 	Networks *[]NetworkReq `json:"networks,omitempty"`
+	// PlacementGroupID puts the server in a rack placement group (FM-5617).
+	PlacementGroupID *string `json:"placementGroupId,omitempty"`
 }
 
 // NetworkReq is a network to attach the server to (FM-5404). The network and its prefixes must already exist.
@@ -100,6 +102,10 @@ type Server struct {
 	// ManagedBy names the i3D product that manages the server (e.g. "flexvm"),
 	// or is empty when the customer manages it.
 	ManagedBy string `json:"managedBy"`
+	// Rack is a hash of the server's rack, nil until it got its machine. PlacementHonored is nil outside a group.
+	Rack             *string `json:"rack"`
+	PlacementGroupID *string `json:"placementGroupId"`
+	PlacementHonored *bool   `json:"placementHonored"`
 }
 
 // ServerNetwork is a network the server is attached to, with its addresses in it (FM-5404). For a server created with
