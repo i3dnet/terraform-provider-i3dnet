@@ -64,12 +64,12 @@ jobs:
       fail-fast: false
       matrix:
         # The lowest supported version (1.0, the first one with plugin
-        # protocol 6) and the three latest Terraform minor versions.
+        # protocol 6) and the latest Terraform minor version. Every entry
+        # delivers real servers, and the test account's IP space is limited,
+        # so the versions in between are left out (FM-5617).
         # FlexVM tests run only on the `main` entry.
         terraform:
           - version: '1.0.*'
-          - version: '1.15.*'
-          - version: '1.16.*'
           - version: '1.17.*'
             main: true
     steps:

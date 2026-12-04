@@ -1,0 +1,145 @@
+package provider
+
+import (
+	"fmt"
+	"os"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+)
+
+// TestAccFlexmetalPlacementGroup manages placement groups without servers on the real API (FM-5617): limits change in
+// place, a cluster group defaults to strict, and the data source and import read a group back.
+func TestAccFlexmetalPlacementGroup(t *testing.T) {
+	t.Parallel()
+
+	if os.Getenv("TF_MAIN") != "true" {
+		t.Skip("To run this test, set TF_MAIN=true env var")
+	}
+	const spread, cluster = "i3dnet_flexmetal_placement_group.spread", "i3dnet_flexmetal_placement_group.cluster"
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: providerConfig(t, resourceNsFlexmetal) + `
+resource "i3dnet_flexmetal_placement_group" "spread" {
+  name      = "terraformAccSpread"
+  strategy  = "spread"
+  min_racks = 3
+}
+
+resource "i3dnet_flexmetal_placement_group" "cluster" {
+  name     = "terraformAccCluster"
+  strategy = "cluster"
+}
+
+data "i3dnet_flexmetal_placement_group" "spread" {
+  id = i3dnet_flexmetal_placement_group.spread.id
+}
+`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrSet(spread, "id"),
+					resource.TestCheckResourceAttr(spread, "min_racks", "3"),
+					resource.TestCheckNoResourceAttr(spread, "strict"),
+					resource.TestCheckResourceAttr(spread, "members.#", "0"),
+					resource.TestCheckResourceAttr(cluster, "strict", "true"),
+					resource.TestCheckNoResourceAttr(cluster, "min_racks"),
+					resource.TestCheckResourceAttr("data.i3dnet_flexmetal_placement_group.spread", "name",
+						"terraformAccSpread"),
+					resource.TestCheckResourceAttr("data.i3dnet_flexmetal_placement_group.spread", "min_racks", "3"),
+				),
+			},
+			{
+				Config: providerConfig(t, resourceNsFlexmetal) + `
+resource "i3dnet_flexmetal_placement_group" "spread" {
+  name     = "terraformAccSpreadRenamed"
+  strategy = "spread"
+}
+
+resource "i3dnet_flexmetal_placement_group" "cluster" {
+  name     = "terraformAccCluster"
+  strategy = "cluster"
+  strict   = false
+}
+`,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(spread, plancheck.ResourceActionUpdate),
+						plancheck.ExpectResourceAction(cluster, plancheck.ResourceActionUpdate),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(spread, "name", "terraformAccSpreadRenamed"),
+					resource.TestCheckNoResourceAttr(spread, "min_racks"),
+					resource.TestCheckResourceAttr(cluster, "strict", "false"),
+				),
+			},
+			{
+				ResourceName:      spread,
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+		},
+	})
+}
+
+// TestAccFlexmetalServersInPlacementGroup delivers three real servers into a spread group in one apply (FM-5617).
+// Terraform creates them at the same time, so the members are placed while the others are being placed too. Each
+// gets the group and a rack, and the group lists all three. Without min_racks the spread is best effort, so the
+// racks themselves depend on the stock and are not asserted.
+func TestAccFlexmetalServersInPlacementGroup(t *testing.T) {
+	// Parallel, so these deliveries run alongside the other acceptance tests instead of adding to the job's time.
+	t.Parallel()
+
+	if os.Getenv("TF_MAIN") != "true" {
+		t.Skip("To run this test, set TF_MAIN=true env var")
+	}
+	const group = "i3dnet_flexmetal_placement_group.placed"
+	config := providerConfig(t, resourceNsFlexmetal) + `
+resource "i3dnet_flexmetal_placement_group" "placed" {
+  name     = "terraformAccPlaced"
+  strategy = "spread"
+}
+
+resource "i3dnet_flexmetal_server" "placed" {
+  count              = 3
+  name               = "terraformPlacementGroupAcceptanceTest${count.index}"
+  location           = "EU: Rotterdam"
+  instance_type      = "bm7.std.8"
+  placement_group_id = i3dnet_flexmetal_placement_group.placed.id
+  os = {
+    slug = "ubuntu-2404-lts"
+  }
+}
+`
+
+	var checks []resource.TestCheckFunc
+	for i := range 3 {
+		server := fmt.Sprintf("i3dnet_flexmetal_server.placed.%d", i)
+		checks = append(checks,
+			resource.TestCheckResourceAttr(server, "status", "delivered"),
+			resource.TestCheckResourceAttrPair(server, "placement_group_id", group, "id"),
+			resource.TestCheckResourceAttrSet(server, "rack"),
+			resource.TestCheckResourceAttrSet(server, "placement_honored"),
+		)
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config, Check: resource.ComposeAggregateTestCheckFunc(checks...)},
+			{
+				// The group refreshed with its members.
+				Config: config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(group, "members.#", "3"),
+					resource.TestCheckResourceAttr(group, "racks_used.#", "1"),
+					resource.TestCheckResourceAttr(group, "racks_used.0.location", "EU: Rotterdam"),
+					resource.TestCheckResourceAttrSet(group, "racks_used.0.racks"),
+				),
+			},
+		},
+	})
+}

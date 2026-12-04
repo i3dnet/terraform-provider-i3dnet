@@ -1,0 +1,1 @@
+terraform import i3dnet_flexmetal_placement_group.workers placement_group_id
