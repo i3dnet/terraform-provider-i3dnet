@@ -202,6 +202,7 @@ output "my_networked_server_ipv4" {
 - `contract_id` (String) Represents client contractId. Format is ^[A-Z0-9_\-.]{0,240}$
 - `networks` (Attributes List) The networks to attach the server to, in this order: untagged or as tagged (802.1Q) VLANs, with addresses from the prefixes you choose, or without addresses (`ip_allocations = []`). Leave it out for the default network and addresses. The networks and prefixes must already exist: create them with the [Dedicated Networks API](https://docs.i3d.net/connectivity/dedicated-networks-api) and refer to them with the `i3dnet_network`, `i3dnet_networks` and `i3dnet_network_prefixes` data sources. Changing `networks` replaces the server. A network created just before the apply can still be provisioning; the delivery waits for it, so raise `timeouts.create` in that case. (see [below for nested schema](#nestedatt--networks))
 - `overflow` (Boolean) If true, the server will be created even if the location is at commited capacity. Default is false.
+- `placement_group_id` (String) The `id` of an `i3dnet_flexmetal_placement_group` to create the server into. The group decides the rack: spread over racks, or together in one rack. Leave it out to place the server on any rack. Changing it replaces the server.
 - `post_install_script` (String) Post install script. A shell script (e.g. bash) that will be executed after your OS is installed. Currently only supported for Linux based operating systems.
 - `ssh_key` (List of String) A list of SSH keys. You can either supply SSH key UUIDs from stored objects in [/v3/sshKey](https://docs.i3d.net/api/api_general#get-v3-sshkey) or provide public keys directly. SSH keys are installed for the root user.
 - `tags` (List of String) A list of tags. There is a maximum of 60 tags per server. Each tag must adhere to this pattern: ^[A-Za-z0-9_:-]{1,64}$
@@ -212,6 +213,8 @@ output "my_networked_server_ipv4" {
 - `created_at` (Number) Server creation timestamp.
 - `delivered_at` (Number) Server delivery timestamp.
 - `ip_addresses` (Attributes List) Server IP address details. (see [below for nested schema](#nestedatt--ip_addresses))
+- `placement_honored` (Boolean) Whether the server was placed as its placement group wants. False when a cluster group that is not strict fell back to another rack. Null without a placement group.
+- `rack` (String) The rack of the server, as a hash that is the same for all servers in that rack. Null while the rack is not known. Useful as a topology label, e.g. in Kubernetes.
 - `released_at` (Number) Server release timestamp.
 - `status` (String) Server delivery status.<br /><li><ul>created</ul><ul>discovering</ul><ul>discovered</ul><ul>allocating</ul><ul>allocated</ul><ul>configuring_network</ul><ul>network_configured</ul><ul>provisioning</ul><ul>provisioned</ul><ul>delivered</ul><ul>failed</ul><ul>releasing</ul><ul>released</ul></li>
 - `status_message` (String) Status message.

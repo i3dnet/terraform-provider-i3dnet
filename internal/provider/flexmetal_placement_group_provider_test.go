@@ -100,6 +100,18 @@ func (f *fakeOneAPI) groupWithMembers(id string) map[string]any {
 	return group
 }
 
+// place gives a server created into a group its own rack (spread), and fails it when failWith is set.
+func (f *fakeOneAPI) place(uuid string, request map[string]any) {
+	server := f.servers[uuid]
+	server["rack"] = fmt.Sprintf("3fa1c%03d", len(f.servers))
+	if id, ok := request["placementGroupId"]; ok {
+		server["placementGroupId"], server["placementHonored"] = id, true
+	}
+	if f.failWith != nil {
+		server["status"], server["statusMessage"] = "failed", *f.failWith
+	}
+}
+
 func (f *fakeOneAPI) lastGroupRequest() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
