@@ -262,11 +262,27 @@ func FlexmetalServerResourceSchema(ctx context.Context) schema.Schema {
 				Description:         "If true, the server will be created even if the location is at commited capacity. Default is false.",
 				MarkdownDescription: "If true, the server will be created even if the location is at commited capacity. Default is false.",
 			},
+			"placement_group_id": schema.StringAttribute{
+				Optional:            true,
+				Computed:            true,
+				Description:         "The placement group to create the server into, from /v3/flexMetal/placementGroups. The group decides the rack: spread over racks, or together in one rack. Omit it to place the server on any rack.",
+				MarkdownDescription: "The placement group to create the server into, from /v3/flexMetal/placementGroups. The group decides the rack: spread over racks, or together in one rack. Omit it to place the server on any rack.",
+			},
+			"placement_honored": schema.BoolAttribute{
+				Computed:            true,
+				Description:         "Whether the server was placed as its placement group wants. False when a cluster group that is not strict fell back to another rack. Null without a placement group.",
+				MarkdownDescription: "Whether the server was placed as its placement group wants. False when a cluster group that is not strict fell back to another rack. Null without a placement group.",
+			},
 			"post_install_script": schema.StringAttribute{
 				Optional:            true,
 				Computed:            true,
 				Description:         "Post install script. A shell script (e.g. bash) that will be executed after your OS is installed. Currently only supported for Linux based operating systems.",
 				MarkdownDescription: "Post install script. A shell script (e.g. bash) that will be executed after your OS is installed. Currently only supported for Linux based operating systems.",
+			},
+			"rack": schema.StringAttribute{
+				Computed:            true,
+				Description:         "The rack of the server, as a hash that is the same for all servers in that rack. Null while the rack is not known. Useful as a topology label, e.g. in Kubernetes.",
+				MarkdownDescription: "The rack of the server, as a hash that is the same for all servers in that rack. Null while the rack is not known. Useful as a topology label, e.g. in Kubernetes.",
 			},
 			"released_at": schema.Int64Attribute{
 				Computed:            true,
@@ -316,7 +332,10 @@ type FlexmetalServerModel struct {
 	Networks          types.List   `tfsdk:"networks"`
 	Os                OsValue      `tfsdk:"os"`
 	Overflow          types.Bool   `tfsdk:"overflow"`
+	PlacementGroupId  types.String `tfsdk:"placement_group_id"`
+	PlacementHonored  types.Bool   `tfsdk:"placement_honored"`
 	PostInstallScript types.String `tfsdk:"post_install_script"`
+	Rack              types.String `tfsdk:"rack"`
 	ReleasedAt        types.Int64  `tfsdk:"released_at"`
 	SshKey            types.List   `tfsdk:"ssh_key"`
 	Status            types.String `tfsdk:"status"`

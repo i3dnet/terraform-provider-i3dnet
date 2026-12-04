@@ -13577,6 +13577,26 @@
                         "example": "MY-CONTRACT-123",
                         "description": "Represents client contractId.",
                         "readOnly": true
+                    },
+                    "rack": {
+                        "type": "string",
+                        "format": "",
+                        "example": "3fa1c09e",
+                        "description": "The rack of the server, as a hash that is the same for all servers in that rack. Null while the rack is not known. Useful as a topology label, e.g. in Kubernetes.",
+                        "readOnly": true
+                    },
+                    "placementGroupId": {
+                        "type": "string",
+                        "format": "",
+                        "example": "01a1d491-9673-706d-97f2-245d96a5e729",
+                        "description": "The placement group the server was created into, or null.",
+                        "readOnly": true
+                    },
+                    "placementHonored": {
+                        "type": "boolean",
+                        "example": true,
+                        "description": "Whether the server was placed as its placement group wants. False when a cluster group that is not strict fell back to another rack. Null without a placement group.",
+                        "readOnly": true
                     }
                 },
                 "additionalProperties": false
@@ -13700,6 +13720,12 @@
                             "$ref": "#/components/schemas/FlexMetalNetworkRequest"
                         },
                         "description": "The networks to attach the server to, in this order: untagged or as tagged VLANs, with addresses from the prefixes you choose, or without addresses. Omit it for the default network and addresses. Create the networks and prefixes first with the Dedicated Networks API."
+                    },
+                    "placementGroupId": {
+                        "type": "string",
+                        "format": "",
+                        "example": "01a1d491-9673-706d-97f2-245d96a5e729",
+                        "description": "The placement group to create the server into, from /v3/flexMetal/placementGroups. The group decides the rack: spread over racks, or together in one rack. Omit it to place the server on any rack."
                     }
                 },
                 "additionalProperties": false,

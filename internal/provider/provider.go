@@ -139,6 +139,7 @@ func (p *i3dnetProvider) DataSources(ctx context.Context) []func() datasource.Da
 		NewTagsDataSource,
 		NewLocationsDataSource,
 		NewFlexvmCloudDataSource,
+		NewFlexmetalPlacementGroupDataSource,
 		NewFlexvmNodeDataSource,
 		NewFlexvmNodesDataSource,
 		NewFabricsDataSource,
@@ -156,6 +157,7 @@ func (p *i3dnetProvider) Resources(ctx context.Context) []func() resource.Resour
 		NewTagResource,
 		NewFlexvmVMResource,
 		NewFlexvmCloudResource,
+		NewFlexmetalPlacementGroupResource,
 		NewFlexvmNodeResource,
 	}
 }

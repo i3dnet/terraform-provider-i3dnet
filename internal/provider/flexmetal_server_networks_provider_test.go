@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -25,11 +26,17 @@ type fakeOneAPI struct {
 	requests []map[string]any
 	servers  map[string]map[string]any
 	refuse   *string // a 422 body for every create
+	// FM-5617: refuseStatus replaces 422 for refuse; failWith fails every server with that status message.
+	refuseStatus int
+	failWith     *string
+	// FM-5617: placement groups by id, and the POST/PATCH bodies sent for them.
+	groups        map[string]map[string]any
+	groupRequests []string
 }
 
 func newFakeOneAPI(t *testing.T) (*fakeOneAPI, *httptest.Server) {
 	t.Helper()
-	api := &fakeOneAPI{servers: map[string]map[string]any{}}
+	api := &fakeOneAPI{servers: map[string]map[string]any{}, groups: map[string]map[string]any{}}
 	srv := httptest.NewServer(http.HandlerFunc(api.handle))
 	t.Cleanup(srv.Close)
 
@@ -42,18 +49,22 @@ func (f *fakeOneAPI) handle(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	path := strings.TrimSuffix(r.URL.Path, "/")
+	if f.handlePlacementGroup(w, r, path) {
+		return
+	}
 	switch {
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/flexMetal/servers"):
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.requests = append(f.requests, body)
 		if f.refuse != nil {
-			w.WriteHeader(http.StatusUnprocessableEntity)
+			w.WriteHeader(cmp.Or(f.refuseStatus, http.StatusUnprocessableEntity))
 			_, _ = w.Write([]byte(*f.refuse))
 			return
 		}
 		uuid := fmt.Sprintf("5f2b1c3d-0000-4000-8000-%012d", len(f.requests))
 		f.servers[uuid] = fakeServer(uuid, body)
+		f.place(uuid, body)
 		created := map[string]any{}
 		for k, v := range f.servers[uuid] {
 			created[k] = v

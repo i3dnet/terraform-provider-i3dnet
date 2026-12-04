@@ -24,6 +24,8 @@ type createdServerCriteria struct {
 	// start of the create request widened by createRecoveryClockSkew, and it
 	// therefore reaches slightly before that request began.
 	NotBefore int64
+	// PlacementGroupID is the group the server was asked into, or "" for none (FM-5617).
+	PlacementGroupID string
 }
 
 // selectCreatedServer looks for the server a create request registered among all
@@ -72,12 +74,24 @@ func matchesCreatedServer(s one_api.Server, c createdServerCriteria) bool {
 	if s.CreatedAt < c.NotBefore {
 		return false
 	}
+	// A server in another group, or in none, was not created by this request.
+	if !equalFoldTrimmed(stringOrEmpty(s.PlacementGroupID), c.PlacementGroupID) {
+		return false
+	}
 	// A server on its way out is never the one we just asked for.
 	if s.ReleasedAt != 0 || s.Status == "releasing" || s.Status == "released" {
 		return false
 	}
 
 	return true
+}
+
+func stringOrEmpty(s *string) string {
+	if s == nil {
+		return ""
+	}
+
+	return *s
 }
 
 func equalFoldTrimmed(a, b string) bool {

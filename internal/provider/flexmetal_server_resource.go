@@ -61,7 +61,8 @@ func (r *serverResource) Schema(ctx context.Context, req resource.SchemaRequest,
 		"~> **Note on import:** the API does not return `ssh_key`, `post_install_script`, " +
 		"`os.kernel_params`, `os.partitions` or `os.ipxe_script_url`, so an imported server has " +
 		"these unset. Add them to your configuration to match the server as it was provisioned; " +
-		"note that a change to `post_install_script` forces replacement."
+		"note that a change to `post_install_script` forces replacement. A server in a placement group gets " +
+		"`placement_group_id` from the API: put it in your configuration too, or the server is replaced."
 
 	// make post_install_script, os.kernel_params and os.partitions as optional:true and computed:false
 	// because they are not included in the GET response body
@@ -131,10 +132,20 @@ func (r *serverResource) Schema(ctx context.Context, req resource.SchemaRequest,
 
 	generatedSchema.Attributes["networks"] = networksSchema(generatedSchema.Attributes["networks"].(schema.ListNestedAttribute))
 
+	// A server cannot leave or change its placement group (FM-5617): not computed, so removing it replaces the server.
+	placementGroupDoc := "The `id` of an `i3dnet_flexmetal_placement_group` to create the server into. The group " +
+		"decides the rack: spread over racks, or together in one rack. Leave it out to place the server on any rack. " +
+		"Changing it replaces the server."
+	generatedSchema.Attributes["placement_group_id"] = schema.StringAttribute{
+		Optional:            true,
+		Description:         placementGroupDoc,
+		MarkdownDescription: placementGroupDoc,
+	}
+
 	modifiers.UpdateComputed(generatedSchema, []string{"tags", "overflow", "contract_id"}, false)
 
-	modifiers.ApplyRequireReplace(generatedSchema, []string{"instance_type", "location", "post_install_script"})
-	modifiers.ApplyUseStateForUnknown(generatedSchema, []string{"uuid", "status", "status_message", "ip_addresses", "released_at", "created_at", "delivered_at", "overflow"})
+	modifiers.ApplyRequireReplace(generatedSchema, []string{"instance_type", "location", "post_install_script", "placement_group_id"})
+	modifiers.ApplyUseStateForUnknown(generatedSchema, []string{"uuid", "status", "status_message", "ip_addresses", "released_at", "created_at", "delivered_at", "overflow", "rack", "placement_honored"})
 
 	resp.Schema = generatedSchema
 }
@@ -193,6 +204,7 @@ func (r *serverResource) Create(ctx context.Context, req resource.CreateRequest,
 		ContractID:        data.ContractId.ValueString(),
 		Overflow:          data.Overflow.ValueBool(),
 		Networks:          networksToRequest(ctx, data.Networks),
+		PlacementGroupID:  data.PlacementGroupId.ValueStringPointer(),
 	}
 
 	createTimeout, diags := data.Timeouts.Create(ctx, 45*time.Minute)
@@ -217,6 +229,8 @@ func (r *serverResource) Create(ctx context.Context, req resource.CreateRequest,
 			Location:     createServerReq.Location,
 			InstanceType: createServerReq.InstanceType,
 			NotBefore:    startedAt - createRecoveryClockSkew,
+			// A server in another placement group would break the requested placement.
+			PlacementGroupID: data.PlacementGroupId.ValueString(),
 		}
 
 		if !createRecoveryPossible(err, ctx.Err()) {
@@ -344,6 +358,13 @@ func serverRespToPlan(ctx context.Context, server *one_api.Server, data *Flexmet
 	if server.ContractID != "" {
 		data.ContractId = types.StringValue(server.ContractID)
 	}
+
+	// The configured group is kept verbatim, like name; the response supplies it on import.
+	if data.PlacementGroupId.IsNull() || data.PlacementGroupId.IsUnknown() {
+		data.PlacementGroupId = types.StringPointerValue(server.PlacementGroupID)
+	}
+	data.Rack = types.StringPointerValue(server.Rack)
+	data.PlacementHonored = types.BoolPointerValue(server.PlacementHonored)
 
 	data.IpAddresses = basetypes.NewListValueMust(
 		resource_flexmetal_server.IpAddressesValue{}.Type(context.Background()),
