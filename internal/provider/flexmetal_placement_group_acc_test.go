@@ -1,12 +1,15 @@
 package provider
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
 // TestAccFlexmetalPlacementGroup manages placement groups without servers on the real API (FM-5617): limits change in
@@ -21,6 +24,7 @@ func TestAccFlexmetalPlacementGroup(t *testing.T) {
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             checkPlacementGroupsDeleted(t),
 		Steps: []resource.TestStep{
 			{
 				Config: providerConfig(t, resourceNsFlexmetal) + `
@@ -147,6 +151,7 @@ resource "i3dnet_flexmetal_server" "placed" {
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             checkPlacementGroupsDeleted(t),
 		Steps: []resource.TestStep{
 			{Config: config, Check: resource.ComposeAggregateTestCheckFunc(checks...)},
 			{
@@ -161,4 +166,25 @@ resource "i3dnet_flexmetal_server" "placed" {
 			},
 		},
 	})
+}
+
+// checkPlacementGroupsDeleted checks that every placement group the test had is gone from the API after the destroy.
+func checkPlacementGroupsDeleted(t *testing.T) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		client := newOneAPIClient(t, resourceNsFlexmetal)
+		for _, rs := range s.RootModule().Resources {
+			if rs.Type != "i3dnet_flexmetal_placement_group" {
+				continue
+			}
+			resp, err := client.GetPlacementGroup(context.Background(), rs.Primary.ID)
+			if err != nil {
+				return fmt.Errorf("reading placement group %s: %w", rs.Primary.ID, err)
+			}
+			if resp.ErrorResponse == nil || resp.ErrorResponse.StatusCode != http.StatusNotFound {
+				return fmt.Errorf("placement group %s still exists after destroy", rs.Primary.ID)
+			}
+		}
+
+		return nil
+	}
 }

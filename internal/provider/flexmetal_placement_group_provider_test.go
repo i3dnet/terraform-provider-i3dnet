@@ -116,6 +116,17 @@ func (f *fakeOneAPI) place(uuid string, request map[string]any) {
 	}
 }
 
+// groupsDeleted checks that the destroy deleted every placement group from the fake API.
+func (f *fakeOneAPI) groupsDeleted(*terraform.State) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.groups) > 0 {
+		return fmt.Errorf("%d placement groups left after destroy", len(f.groups))
+	}
+
+	return nil
+}
+
 func (f *fakeOneAPI) lastGroupRequest() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -146,6 +157,7 @@ func TestPlacementGroupSpreadThroughTheProvider(t *testing.T) {
 
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             api.groupsDeleted,
 		Steps: []resource.TestStep{
 			{
 				Config: placementGroupConfig(srv.URL, `
@@ -225,6 +237,7 @@ func TestPlacementGroupClusterStrictThroughTheProvider(t *testing.T) {
 
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             api.groupsDeleted,
 		Steps: []resource.TestStep{
 			{
 				Config: placementGroupConfig(srv.URL, `

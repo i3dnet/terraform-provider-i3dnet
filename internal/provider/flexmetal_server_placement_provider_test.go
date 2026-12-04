@@ -50,6 +50,7 @@ func TestServersInASpreadGroupThroughTheProvider(t *testing.T) {
 
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             api.groupsDeleted,
 		Steps: []resource.TestStep{
 			{
 				Config: groupServersConfig(srv.URL, 3, inWorkersGroup),
