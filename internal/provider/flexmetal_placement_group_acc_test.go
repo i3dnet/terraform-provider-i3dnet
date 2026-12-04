@@ -109,8 +109,15 @@ resource "i3dnet_flexmetal_server" "placed" {
   location           = "EU: Rotterdam"
   instance_type      = "bm7.std.8"
   placement_group_id = i3dnet_flexmetal_placement_group.placed.id
+  # Talos installs faster than a full Linux install; the OS doesn't matter for placement.
   os = {
-    slug = "ubuntu-2404-lts"
+    slug = "talos-omni-1116"
+    kernel_params = [
+      {
+        key   = "siderolink.api"
+        value = "https://siderolink.api/?jointoken=secret"
+      },
+    ]
   }
 }
 `
