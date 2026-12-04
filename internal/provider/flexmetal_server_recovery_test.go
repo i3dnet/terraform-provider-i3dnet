@@ -333,3 +333,43 @@ func TestCreateRecoveryUnavailableHint(t *testing.T) {
 		})
 	}
 }
+
+// FM-5617: a server in another placement group, or in none, is not the one we asked for.
+func TestSelectCreatedServerMatchesThePlacementGroup(t *testing.T) {
+	inGroup := func(uuid, group string) one_api.Server {
+		s := testServer(uuid, "wk-0054", "created", 1100)
+		if group != "" {
+			s.PlacementGroupID = &group
+		}
+		return s
+	}
+
+	tests := map[string]struct {
+		group     string
+		server    one_api.Server
+		wantMatch string
+	}{
+		"same group is adopted":       {"01a1d491-9673-706d-97f2-245d96a5e729", inGroup("a", "01a1d491-9673-706d-97f2-245d96a5e729"), "a"},
+		"other group is ignored":      {"01a1d491-9673-706d-97f2-245d96a5e729", inGroup("a", "01a1d491-9673-706d-97f2-000000000002"), ""},
+		"no group is ignored":         {"01a1d491-9673-706d-97f2-245d96a5e729", inGroup("a", ""), ""},
+		"group not asked for ignored": {"", inGroup("a", "01a1d491-9673-706d-97f2-245d96a5e729"), ""},
+		"no group asked, none given":  {"", inGroup("a", ""), "a"},
+		"group id case is ignored":    {"01A1D491-9673-706D-97F2-245D96A5E729", inGroup("a", "01a1d491-9673-706d-97f2-245d96a5e729"), "a"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			criteria := createdServerCriteria{Name: "wk-0054", Location: "EU: Rotterdam", InstanceType: "bm7.std.8",
+				NotBefore: 1000, PlacementGroupID: tc.group}
+
+			match, _ := selectCreatedServer([]one_api.Server{tc.server}, criteria)
+			got := ""
+			if match != nil {
+				got = match.Uuid
+			}
+			if got != tc.wantMatch {
+				t.Errorf("match = %q, want %q", got, tc.wantMatch)
+			}
+		})
+	}
+}

@@ -61,7 +61,8 @@ func (r *serverResource) Schema(ctx context.Context, req resource.SchemaRequest,
 		"~> **Note on import:** the API does not return `ssh_key`, `post_install_script`, " +
 		"`os.kernel_params`, `os.partitions` or `os.ipxe_script_url`, so an imported server has " +
 		"these unset. Add them to your configuration to match the server as it was provisioned; " +
-		"note that a change to `post_install_script` forces replacement."
+		"note that a change to `post_install_script` forces replacement. A server in a placement group gets " +
+		"`placement_group_id` from the API: put it in your configuration too, or the server is replaced."
 
 	// make post_install_script, os.kernel_params and os.partitions as optional:true and computed:false
 	// because they are not included in the GET response body
@@ -228,6 +229,8 @@ func (r *serverResource) Create(ctx context.Context, req resource.CreateRequest,
 			Location:     createServerReq.Location,
 			InstanceType: createServerReq.InstanceType,
 			NotBefore:    startedAt - createRecoveryClockSkew,
+			// A server in another placement group would break the requested placement.
+			PlacementGroupID: data.PlacementGroupId.ValueString(),
 		}
 
 		if !createRecoveryPossible(err, ctx.Err()) {

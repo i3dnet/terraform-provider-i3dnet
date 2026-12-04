@@ -18,7 +18,7 @@ import (
 // FM-5617: i3dnet_flexmetal_placement_group through Terraform against a fake One API.
 
 // handlePlacementGroup answers /flexMetal/placementGroups like One API. Members are the servers created with the
-// group's id that are not released. Called with f.mu held; false when the path is not a placement group one.
+// group's id that are not released or failed, as in Metalworks. Called with f.mu held; false when the path is not a placement group one.
 func (f *fakeOneAPI) handlePlacementGroup(w http.ResponseWriter, r *http.Request, path string) bool {
 	i := strings.Index(path, "/flexMetal/placementGroups")
 	if i < 0 {
@@ -88,7 +88,7 @@ func (f *fakeOneAPI) groupWithMembers(id string) map[string]any {
 	members := []any{}
 	racks := map[string]int{}
 	for uuid, server := range f.servers {
-		if server["placementGroupId"] != id || server["status"] == "released" {
+		if server["placementGroupId"] != id || server["status"] == "released" || server["status"] == "failed" {
 			continue
 		}
 		location := server["location"].(map[string]any)
