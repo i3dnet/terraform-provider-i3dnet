@@ -8,6 +8,12 @@ on:
     paths-ignore:
       - 'README.md'
 
+# One run per branch at a time: the acceptance tests deliver real servers, and overlapping runs of quick pushes ran
+# the test account out of public IPs. Queue instead of cancel: a cancelled run stops before its servers are released.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 # Testing only needs permissions to read the repository contents.
 permissions:
   contents: read
