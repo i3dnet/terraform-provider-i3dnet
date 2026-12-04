@@ -88,7 +88,8 @@ resource "i3dnet_flexmetal_placement_group" "cluster" {
 // TestAccFlexmetalServersInPlacementGroup delivers three real servers into a spread group in one apply (FM-5617).
 // Terraform creates them at the same time, so the members are placed while the others are being placed too. Each
 // gets the group and a rack, and the group lists all three. Without min_racks the spread is best effort, so the
-// racks themselves depend on the stock and are not asserted.
+// racks themselves depend on the stock and are not asserted. The servers are only on the long-lived layer 2 network
+// I3D_TEST_NETWORK_L2_ID (see TestAccFlexmetalServerNetworks): the test account has few public IPs per location.
 func TestAccFlexmetalServersInPlacementGroup(t *testing.T) {
 	// Parallel, so these deliveries run alongside the other acceptance tests instead of adding to the job's time.
 	t.Parallel()
@@ -96,8 +97,12 @@ func TestAccFlexmetalServersInPlacementGroup(t *testing.T) {
 	if os.Getenv("TF_MAIN") != "true" {
 		t.Skip("To run this test, set TF_MAIN=true env var")
 	}
+	l2Network := os.Getenv("I3D_TEST_NETWORK_L2_ID")
+	if l2Network == "" {
+		t.Skip("To run this test, set I3D_TEST_NETWORK_L2_ID")
+	}
 	const group = "i3dnet_flexmetal_placement_group.placed"
-	config := providerConfig(t, resourceNsFlexmetal) + `
+	config := providerConfig(t, resourceNsFlexmetal) + fmt.Sprintf(`
 resource "i3dnet_flexmetal_placement_group" "placed" {
   name     = "terraformAccPlaced"
   strategy = "spread"
@@ -109,6 +114,13 @@ resource "i3dnet_flexmetal_server" "placed" {
   location           = "EU: Rotterdam"
   instance_type      = "bm7.std.8"
   placement_group_id = i3dnet_flexmetal_placement_group.placed.id
+  networks = [
+    {
+      network_id     = %q
+      tagged         = true
+      ip_allocations = []
+    },
+  ]
   # Talos installs faster than a full Linux install; the OS doesn't matter for placement.
   os = {
     slug = "talos-omni-1116"
@@ -120,7 +132,7 @@ resource "i3dnet_flexmetal_server" "placed" {
     ]
   }
 }
-`
+`, l2Network)
 
 	var checks []resource.TestCheckFunc
 	for i := range 3 {
