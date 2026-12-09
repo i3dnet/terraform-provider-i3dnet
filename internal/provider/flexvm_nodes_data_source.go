@@ -33,10 +33,12 @@ type flexvmNodesDataSourceModel struct {
 }
 
 var flexvmNodeObjectAttrTypes = map[string]attr.Type{
-	"id":     types.StringType,
-	"name":   types.StringType,
-	"serial": types.StringType,
-	"status": types.StringType,
+	"id":             types.StringType,
+	"name":           types.StringType,
+	"serial":         types.StringType,
+	"status":         types.StringType,
+	"contract_id":    types.StringType,
+	"failure_reason": types.StringType,
 }
 
 func (d *flexvmNodesDataSource) Configure(ctx context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -75,6 +77,14 @@ func (d *flexvmNodesDataSource) Schema(ctx context.Context, req datasource.Schem
 						"status": schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "The status of the Node. One of: `created`, `requested`, `bootstrapping`, `running`, `failed`, `deleting`, `deleted`.",
+						},
+						"contract_id": schema.StringAttribute{
+							Computed:            true,
+							MarkdownDescription: "Contract the Node is billed to, or empty for an on-demand Node.",
+						},
+						"failure_reason": schema.StringAttribute{
+							Computed:            true,
+							MarkdownDescription: "Why the Node failed, for a Node in the `failed` status. Empty otherwise.",
 						},
 					},
 				},
@@ -115,10 +125,12 @@ func (d *flexvmNodesDataSource) Read(ctx context.Context, req datasource.ReadReq
 	nodeValues := make([]attr.Value, 0, len(nodesResp.Nodes))
 	for _, node := range nodesResp.Nodes {
 		obj, diags := types.ObjectValue(flexvmNodeObjectAttrTypes, map[string]attr.Value{
-			"id":     types.StringValue(node.ID),
-			"name":   types.StringValue(node.Name),
-			"serial": types.StringValue(node.Serial),
-			"status": types.StringValue(node.Status),
+			"id":             types.StringValue(node.ID),
+			"name":           types.StringValue(node.Name),
+			"serial":         types.StringValue(node.Serial),
+			"status":         types.StringValue(node.Status),
+			"contract_id":    types.StringPointerValue(node.ContractID),
+			"failure_reason": types.StringPointerValue(node.FailureReason),
 		})
 		resp.Diagnostics.Append(diags...)
 		nodeValues = append(nodeValues, obj)

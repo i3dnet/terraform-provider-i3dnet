@@ -37,6 +37,8 @@ output "node_serial" {
 
 ### Read-Only
 
+- `contract_id` (String) Contract the Node is billed to, or empty for an on-demand Node.
+- `failure_reason` (String) Why the Node failed, for a Node in the `failed` status. Empty otherwise.
 - `name` (String) Cloud Node name.
 - `serial` (String) Cloud Node serial number.
 - `status` (String) The status of the Node. One of: `created`, `requested`, `bootstrapping`, `running`, `failed`, `deleting`, `deleted`.

@@ -17,11 +17,19 @@ const flexvmNodesMaxPages = 10
 
 // FlexvmNodeObj is the FlexVM Cloud Node representation returned by the API.
 type FlexvmNodeObj struct {
-	ID     string          `json:"id"`
-	Name   string          `json:"name"`
-	Serial string          `json:"serial"`
-	Status string          `json:"status"`
-	Cloud  *FlexvmCloudObj `json:"cloud"`
+	ID            string          `json:"id"`
+	Name          string          `json:"name"`
+	Serial        string          `json:"serial"`
+	Status        string          `json:"status"`
+	ContractID    *string         `json:"contract_id"`
+	FailureReason *string         `json:"failure_reason"`
+	Cloud         *FlexvmCloudObj `json:"cloud"`
+}
+
+// FlexvmCreateNodeReq is the optional create body. Without a contract the
+// Node is created on demand.
+type FlexvmCreateNodeReq struct {
+	ContractID *string `json:"contract_id,omitempty"`
 }
 
 // CloudID returns the UUID of the Cloud the node belongs to, or "" if absent.
@@ -65,13 +73,23 @@ func (c *Client) FlexvmGetNode(ctx context.Context, cloudID, nodeID string) (*Fl
 }
 
 // FlexvmCreateNode adds a new bare metal Node to the given Cloud. The Node uses
-// the Cloud's instance type and location, so no request body is required.
+// the Cloud's instance type and location. A contract ID bills the Node to that
+// FlexMetal contract; without one the body is omitted and the Node is on demand.
 //
 // On success, a FlexvmNodeResponse is returned and the creation / provisioning process
 // continues in the background until the node's status turns to 'running' or 'failed' (in case
 // it failed).
-func (c *Client) FlexvmCreateNode(ctx context.Context, cloudID string) (*FlexvmNodeResponse, error) {
-	resp, err := c.callAPI(ctx, http.MethodPost, flexVMEndpoint, fmt.Sprintf("clouds/%s/nodes", cloudID), nil, nil)
+func (c *Client) FlexvmCreateNode(ctx context.Context, cloudID string, req FlexvmCreateNodeReq) (*FlexvmNodeResponse, error) {
+	var body []byte
+	if req.ContractID != nil {
+		b, err := json.Marshal(req)
+		if err != nil {
+			return nil, fmt.Errorf("error encoding create node request: %w", err)
+		}
+		body = b
+	}
+
+	resp, err := c.callAPI(ctx, http.MethodPost, flexVMEndpoint, fmt.Sprintf("clouds/%s/nodes", cloudID), body, nil)
 	if err != nil {
 		return nil, fmt.Errorf("error calling flexvm create node API: %w", err)
 	}
