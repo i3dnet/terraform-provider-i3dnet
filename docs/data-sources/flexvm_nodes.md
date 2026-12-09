@@ -39,6 +39,8 @@ output "node_names" {
 
 Read-Only:
 
+- `contract_id` (String) Contract the Node is billed to, or empty for an on-demand Node.
+- `failure_reason` (String) Why the Node failed, for a Node in the `failed` status. Empty otherwise.
 - `id` (String) Cloud Node UUID.
 - `name` (String) Cloud Node name.
 - `serial` (String) Cloud Node serial number.

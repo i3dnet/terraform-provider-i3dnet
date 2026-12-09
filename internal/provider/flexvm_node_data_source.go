@@ -27,11 +27,13 @@ type flexvmNodeDataSource struct {
 }
 
 type flexvmNodeDataSourceModel struct {
-	CloudID types.String `tfsdk:"cloud_id"`
-	ID      types.String `tfsdk:"id"`
-	Name    types.String `tfsdk:"name"`
-	Serial  types.String `tfsdk:"serial"`
-	Status  types.String `tfsdk:"status"`
+	CloudID       types.String `tfsdk:"cloud_id"`
+	ID            types.String `tfsdk:"id"`
+	Name          types.String `tfsdk:"name"`
+	Serial        types.String `tfsdk:"serial"`
+	Status        types.String `tfsdk:"status"`
+	ContractID    types.String `tfsdk:"contract_id"`
+	FailureReason types.String `tfsdk:"failure_reason"`
 }
 
 func (d *flexvmNodeDataSource) Configure(ctx context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -66,6 +68,14 @@ func (d *flexvmNodeDataSource) Schema(ctx context.Context, req datasource.Schema
 			"status": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "The status of the Node. One of: `created`, `requested`, `bootstrapping`, `running`, `failed`, `deleting`, `deleted`.",
+			},
+			"contract_id": schema.StringAttribute{
+				Computed:            true,
+				MarkdownDescription: "Contract the Node is billed to, or empty for an on-demand Node.",
+			},
+			"failure_reason": schema.StringAttribute{
+				Computed:            true,
+				MarkdownDescription: "Why the Node failed, for a Node in the `failed` status. Empty otherwise.",
 			},
 		},
 	}
@@ -105,6 +115,8 @@ func (d *flexvmNodeDataSource) Read(ctx context.Context, req datasource.ReadRequ
 	data.Name = types.StringValue(node.Name)
 	data.Serial = types.StringValue(node.Serial)
 	data.Status = types.StringValue(node.Status)
+	data.ContractID = types.StringPointerValue(node.ContractID)
+	data.FailureReason = types.StringPointerValue(node.FailureReason)
 	if node.CloudID() != "" {
 		data.CloudID = types.StringValue(node.CloudID())
 	}

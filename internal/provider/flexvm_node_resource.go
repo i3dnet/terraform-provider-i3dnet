@@ -10,12 +10,14 @@ import (
 	"terraform-provider-i3dnet/internal/one_api"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
@@ -36,12 +38,14 @@ type flexvmNodeResource struct {
 }
 
 type FlexvmNodeModel struct {
-	CloudID  types.String   `tfsdk:"cloud_id"`
-	ID       types.String   `tfsdk:"id"`
-	Name     types.String   `tfsdk:"name"`
-	Serial   types.String   `tfsdk:"serial"`
-	Status   types.String   `tfsdk:"status"`
-	Timeouts timeouts.Value `tfsdk:"timeouts"`
+	CloudID       types.String   `tfsdk:"cloud_id"`
+	ContractID    types.String   `tfsdk:"contract_id"`
+	ID            types.String   `tfsdk:"id"`
+	Name          types.String   `tfsdk:"name"`
+	Serial        types.String   `tfsdk:"serial"`
+	Status        types.String   `tfsdk:"status"`
+	FailureReason types.String   `tfsdk:"failure_reason"`
+	Timeouts      timeouts.Value `tfsdk:"timeouts"`
 }
 
 func (r *flexvmNodeResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -57,11 +61,25 @@ func (r *flexvmNodeResource) Schema(ctx context.Context, req resource.SchemaRequ
 		MarkdownDescription: "Manages a bare metal Node within an i3D.net FlexVM private cloud. A Node uses the " +
 			"Cloud's instance type and location, so the only required input is the Cloud UUID; all other " +
 			"attributes are assigned by the platform. Creating a Node provisions bare metal hardware, which can " +
-			"take a while; the resource waits until the Node reaches the `running` status.",
+			"take a while; the resource waits until the Node reaches the `running` status.\n\n" +
+			"Each Node is a FlexMetal server on your account and counts towards your FlexMetal quota for the " +
+			"Cloud's instance type at its location.",
 		Attributes: map[string]schema.Attribute{
 			"cloud_id": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "UUID of the Cloud in which to create the Node.",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			"contract_id": schema.StringAttribute{
+				Optional: true,
+				MarkdownDescription: "FlexMetal contract to bill the Node to. The Node then uses the contract's " +
+					"committed quota and fails if that quota is used up. Without it, the Node is created on " +
+					"demand. Changing this forces a new Node.",
+				Validators: []validator.String{
+					stringvalidator.LengthBetween(1, 255),
+				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
@@ -84,6 +102,10 @@ func (r *flexvmNodeResource) Schema(ctx context.Context, req resource.SchemaRequ
 			"status": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "The status of the Node. One of: `created`, `requested`, `bootstrapping`, `running`, `failed`, `deleting`, `deleted`.",
+			},
+			"failure_reason": schema.StringAttribute{
+				Computed:            true,
+				MarkdownDescription: "Why the Node failed, for a Node in the `failed` status. Empty otherwise.",
 			},
 			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
 				Create: true,
@@ -111,7 +133,9 @@ func (r *flexvmNodeResource) Create(ctx context.Context, req resource.CreateRequ
 
 	cloudID := data.CloudID.ValueString()
 
-	nodeResp, err := r.client.FlexvmCreateNode(ctx, cloudID)
+	nodeResp, err := r.client.FlexvmCreateNode(ctx, cloudID, one_api.FlexvmCreateNodeReq{
+		ContractID: data.ContractID.ValueStringPointer(),
+	})
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error creating FlexVM Cloud Node",
@@ -143,10 +167,11 @@ func (r *flexvmNodeResource) Create(ctx context.Context, req resource.CreateRequ
 
 	if data.Status.ValueString() != "running" {
 		// The Node did not come up; its last observed status is already in state.
-		resp.Diagnostics.AddError(
-			"FlexVM Cloud Node creation failed, node is not running",
-			fmt.Sprintf("Node did not reach 'running' status.\nNode id: %s", nodeID),
-		)
+		detail := fmt.Sprintf("Node did not reach 'running' status.\nNode id: %s", nodeID)
+		if reason := data.FailureReason.ValueString(); reason != "" {
+			detail += "\nFailure reason: " + reason
+		}
+		resp.Diagnostics.AddError("FlexVM Cloud Node creation failed, node is not running", detail)
 		return
 	}
 }
@@ -162,8 +187,8 @@ func (r *flexvmNodeResource) Read(ctx context.Context, req resource.ReadRequest,
 }
 
 func (r *flexvmNodeResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	// No update API exists and the only configurable attribute (cloud_id) has
-	// RequiresReplace, so Terraform destroys and recreates instead of calling Update.
+	// No update API exists and every configurable attribute (cloud_id,
+	// contract_id) has RequiresReplace, so Terraform recreates instead.
 }
 
 func (r *flexvmNodeResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -364,6 +389,8 @@ func flexvmNodeRespToState(node *one_api.FlexvmNodeObj, data *FlexvmNodeModel) {
 	data.Name = types.StringValue(node.Name)
 	data.Serial = types.StringValue(node.Serial)
 	data.Status = types.StringValue(node.Status)
+	data.ContractID = types.StringPointerValue(node.ContractID)
+	data.FailureReason = types.StringPointerValue(node.FailureReason)
 	if node.CloudID() != "" {
 		data.CloudID = types.StringValue(node.CloudID())
 	}
