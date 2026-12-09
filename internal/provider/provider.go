@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"os"
 
+	"terraform-provider-i3dnet/internal/flexkube_api"
 	"terraform-provider-i3dnet/internal/network_api"
 	"terraform-provider-i3dnet/internal/one_api"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
@@ -17,7 +19,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
-var _ provider.Provider = (*i3dnetProvider)(nil)
+var (
+	_ provider.Provider                       = (*i3dnetProvider)(nil)
+	_ provider.ProviderWithEphemeralResources = (*i3dnetProvider)(nil)
+)
 
 func New() provider.Provider {
 	return &i3dnetProvider{}
@@ -116,17 +121,27 @@ func (p *i3dnetProvider) Configure(ctx context.Context, req provider.ConfigureRe
 		return
 	}
 
+	flexkubeClient, err := flexkube_api.NewAPI(apiKey, config.BaseURL.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError(
+			"Could not initialize i3D.net FlexKube API client",
+			fmt.Sprintf("error: %s", err))
+		return
+	}
+
 	// Make the API clients available during DataSource and Resource type Configure methods.
-	data := &providerClients{oneAPI: client, network: networkClient}
+	data := &providerClients{oneAPI: client, network: networkClient, flexkube: flexkubeClient}
 	resp.DataSourceData = data
 	resp.ResourceData = data
+	resp.EphemeralResourceData = data
 }
 
 // providerClients is what the provider hands to every resource and data source
 // through ProviderData.
 type providerClients struct {
-	oneAPI  *one_api.Client
-	network *network_api.ClientWithResponses
+	oneAPI   *one_api.Client
+	network  *network_api.ClientWithResponses
+	flexkube *flexkube_api.ClientWithResponses
 }
 
 func (p *i3dnetProvider) Metadata(ctx context.Context, req provider.MetadataRequest, resp *provider.MetadataResponse) {
@@ -147,6 +162,7 @@ func (p *i3dnetProvider) DataSources(ctx context.Context) []func() datasource.Da
 		NewNetworksDataSource,
 		NewNetworkPrefixesDataSource,
 		NewNetworkIPAddressesDataSource,
+		NewFlexkubeClusterStatusDataSource,
 	}
 }
 
@@ -159,5 +175,12 @@ func (p *i3dnetProvider) Resources(ctx context.Context) []func() resource.Resour
 		NewFlexvmCloudResource,
 		NewFlexmetalPlacementGroupResource,
 		NewFlexvmNodeResource,
+		NewFlexkubeClusterResource,
+	}
+}
+
+func (p *i3dnetProvider) EphemeralResources(_ context.Context) []func() ephemeral.EphemeralResource {
+	return []func() ephemeral.EphemeralResource{
+		NewFlexkubeKubeconfigEphemeralResource,
 	}
 }

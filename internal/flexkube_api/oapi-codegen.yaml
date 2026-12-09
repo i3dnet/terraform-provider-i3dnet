@@ -1,0 +1,13 @@
+# oapi-codegen configuration for the FlexKube API client. Run through
+# `make generate`, which executes go generate in tools/, so the paths below are
+# relative to tools/.
+package: flexkube_api
+generate:
+  models: true
+  client: true
+output: ../internal/flexkube_api/client.gen.go
+output-options:
+  nullable-type: true
+  # The spec has a ListClustersResponse schema, which collides with the
+  # generated response wrapper of listClusters without a suffix.
+  response-type-suffix: Resp
